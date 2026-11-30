@@ -37,9 +37,9 @@
         # # maxAttemptsPerRequest: 3      # 一次请求里最多试几个成员，默认等于成员数
         # members:
         #   - label: 主号                   # 成员名，同一池内不重名
-        #     provider: open-design         # 必须是这台机器上已配置好的路由名
-        #     model: deepseek-v4.1-flash    # 那个路由接受的模型 id
-        #     keyGroup: open-design         # 同一把 key 的多个路由写同一个组，冷却只记一次
+        #     provider: <已配置的路由名>     # 必须是这台机器上已配置好的路由名
+        #     model: <该路由接受的模型编号>  # 那个路由接受的模型 id
+        #     keyGroup: 主号                # 同一把 key 的多个路由写同一个组，冷却只记一次
         #
         # 各成员额度用完之后的冷却时长（毫秒）。默认值：
         #   weekly     7 天        —— 周额度耗尽
@@ -60,6 +60,6 @@
         #     shareCooldown: false        # 默认 false：这个池的冷却只记在自己账上
         #     members:
         #       - label: 备用
-        #         provider: doubao
-        #         model: doubao-seed-evolving
-        #         keyGroup: doubao
+        #         provider: <已配置的路由名>
+        #         model: <该路由接受的模型编号>
+        #         keyGroup: 备用

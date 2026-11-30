@@ -627,7 +627,7 @@ class KeyPoolAdapter {
       // 档位派发按四态：
       // - 上层选了档、成员声明支持(supported)或容量暂未知(capacity-unknown)：发上层选的档；
       // - 上层选了档、但成员没声明档位(undeclared)：不发档位字段，走服务商自己的默认档，
-      //   这正是修掉 open-design 被 high 反复打回的关键；
+      //   这正是修掉"未声明档位的成员被高档位反复打回"的关键；
       // - 上层没选档：退回成员自己配的默认档，也没配就不发。
       let effort
       if (wantedEffort !== undefined) {
@@ -948,8 +948,8 @@ export function apply(ctx, rawConfig = {}) {
   /**
    * 池对外能提供哪些思考档位 = 可用成员的**并集**。
    *
-   * 为什么不是交集：池里常混着"支持档位"和"没声明档位"的服务商（比如 open-design
-   * 那条没声明、豆包声明了四档）。取交集会让整池一个档位都宣告不出来，用户根本选
+   * 为什么不是交集：池里常混着"支持档位"和"没声明档位"的服务商（比如某些中转线
+   * 没声明档位、而另一些声明了四档）。取交集会让整池一个档位都宣告不出来，用户根本选
    * 不到。取并集才让人能选，选完由 streamFor 把请求只派给支持该档位的成员。
    */
   function aggregateReasoning(members) {
@@ -1033,7 +1033,7 @@ export function apply(ctx, rawConfig = {}) {
      * - 'unsupported'      容量读到了、它声明了档位，但不含这一档（比如只支持 low）
      *                      → 上层选这档时不派给它，避免被上游拒收。
      * - 'undeclared'       容量读到了（窗口/输出都在），但根本没声明 reasoning。
-     *                      典型是 open-design 中转那几条：号有额度、链路通，只是不认
+     *                      典型是某些中转线：号有额度、链路通，只是不认
      *                      reasoningEffort 字段。选了档位也**保留它当候选、但不发档位
      *                      字段**，走上游自己的默认档 —— 这就是"未声明不发档位"修法。
      * - 'capacity-unknown' 容量还没读进来（缓存未命中/读失败）。沿用旧容错：不轻易把
@@ -1711,13 +1711,30 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  const CORS_HEADERS = {
-    // DSH 自己的设置页（http://127.0.0.1:56204）要跨端口读这个管理接口，
-    // 所以放行本机页面。只在本机回环地址上监听，不对外。
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
-    'access-control-max-age': '600',
+  // 只放行本机回环页面（DSH 设置页、独立面板）跨端口读这个管理接口。
+  // 不回 '*' ：否则任何人只要让你浏览器打开一个网页，那个网页的脚本就能读走你的
+  // 号池成员列表、并且以你的身份改号池（本机服务默认信任来源）。
+  const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
+
+  function corsHeaders(req) {
+    const headers = {
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+      'access-control-max-age': '600',
+      vary: 'origin',
+    }
+    const origin = req?.headers?.origin
+    if (typeof origin === 'string' && LOOPBACK_ORIGIN.test(origin)) {
+      headers['access-control-allow-origin'] = origin
+    }
+    return headers
+  }
+
+  // 带 Origin 的请求必须是本机页面发起的；没有 Origin（本机命令行、curl、真机探针）放行。
+  function originAllowed(req) {
+    const origin = req?.headers?.origin
+    if (origin === undefined || origin === '') return true
+    return typeof origin === 'string' && LOOPBACK_ORIGIN.test(origin)
   }
 
   function sendJson(res, code, value) {
@@ -1729,7 +1746,7 @@ export function apply(ctx, rawConfig = {}) {
       // 表现成"点按钮偶尔失败"。
       connection: 'close',
       'cache-control': 'no-store',
-      ...CORS_HEADERS,
+      ...corsHeaders(res.req),
     })
     res.end(body)
   }
@@ -1793,8 +1810,14 @@ export function apply(ctx, rawConfig = {}) {
 
     if (req.method === 'OPTIONS') {
       // 跨域预检：DSH 设置页里的号池区块发 JSON 前会先来这一下。
-      res.writeHead(204, { connection: 'close', ...CORS_HEADERS })
+      res.writeHead(204, { connection: 'close', ...corsHeaders(req) })
       res.end()
+      return
+    }
+
+    // 非本机页面发起的跨站请求一律拒掉（防别的网页借你浏览器动号池）。
+    if (!originAllowed(req)) {
+      sendJson(res, 403, { ok: false, error: '只接受本机页面访问' })
       return
     }
 

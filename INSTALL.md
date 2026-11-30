@@ -8,12 +8,12 @@
 
 ## 一、拿到文件
 
-一个文件：`dsh-llm-key-pool-0.3.0.tgz`。放到哪个目录都行，路径里最好不要有空格和中文——省得命令里引号打错。
+一个文件：`dsh-llm-key-pool-<版本>.tgz`。放到哪个目录都行，路径里最好不要有空格和中文——省得命令里引号打错。
 
 下面用 `<包路径>` 代表这个文件的完整路径，例如：
 
 ```
-D:\download\dsh-llm-key-pool-0.3.0.tgz
+D:\download\dsh-llm-key-pool-<版本>.tgz
 ```
 
 ---
@@ -29,7 +29,7 @@ dsh plugin --profile desktop add "<包路径>"
 - `--profile desktop` 里的 `desktop` 是**配置档名字**。不知道自己叫什么，先看一眼目录：`C:\Users\<你的用户名>\.dsh\profiles\` 下面有几个文件夹，装 DS Bot 的那个通常叫 `desktop`；装的是纯 DSH 就可能是 `default` 或 `tui`。用哪个就把 `desktop` 换成哪个。
 - 包路径**要带引号**，前后都要。
 
-命令跑完会刷一段 pnpm 的输出，最后出现 `+ dsh-llm-key-pool 0.3.0` 就是装上了。
+命令跑完会刷一段 pnpm 的输出，最后出现 `+ dsh-llm-key-pool` 就是装上了。
 
 ### 没装成的话
 

@@ -543,6 +543,25 @@ async function mountPlugin(config, inners, extra = {}) {
   })
   eq('改不存在的池返回 400', bad.status, 400)
 
+  // 跨站来源必须被拒：别的网页不许借本机服务读号池或改号池
+  const evil = await fetch(`${base}/api/state`, { headers: { origin: 'https://evil.example' } })
+  eq('外站来源读状态被拒 403', evil.status, 403)
+  eq('外站来源拿不到放行头', evil.headers.get('access-control-allow-origin'), null)
+  const evilPost = await fetch(`${base}/api/pool/rename`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+    body: JSON.stringify({ route: 'pool', name: '被改了' }),
+  })
+  eq('外站来源改号池被拒 403', evilPost.status, 403)
+  const loopback = await fetch(`${base}/api/state`, { headers: { origin: `http://127.0.0.1:${port}` } })
+  eq('本机页面照常 200', loopback.status, 200)
+  eq('本机页面拿到回显的来源', loopback.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`)
+  const preflight = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: `http://127.0.0.1:${port}` } })
+  eq('预检 204', preflight.status, 204)
+  eq('预检不回显外站来源', preflight.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`)
+  const preflightEvil = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: 'https://evil.example' } })
+  eq('外站预检不发放行头', preflightEvil.headers.get('access-control-allow-origin'), null)
+
   dispose()
   await new Promise(resolve => setTimeout(resolve, 100))
 }

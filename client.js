@@ -435,7 +435,7 @@ window.__ModuleLoader__.load({
       }
       const createPool = () => {
         const source = pools[0]
-        const name = prompt('新号池叫什么？（比如「个人用」「QooTa 产品」）', `号池 ${pools.length + 1}`)
+        const name = prompt('新号池叫什么？（比如「个人用」「工作用」）', `号池 ${pools.length + 1}`)
         if (name === null) return
         if (source !== undefined) {
           // 有池就照抄第一个池的成员和顺序，进来再改。

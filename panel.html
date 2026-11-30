@@ -621,7 +621,7 @@ $('refresh').addEventListener('click', async () => {
 })
 
 $('create').addEventListener('click', async () => {
-  const name = prompt('新号池叫什么？（比如「个人用」「QooTa 产品」）', `号池 ${(state.pools || []).length + 1}`)
+  const name = prompt('新号池叫什么？（比如「个人用」「工作用」）', `号池 ${(state.pools || []).length + 1}`)
   if (name === null) return
   const from = (state.pools || [])[0]
   try {
