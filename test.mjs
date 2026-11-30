@@ -1,7 +1,7 @@
 // 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
-import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage } from './index.js'
+import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage, scrubSecrets } from './index.js'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -67,6 +67,30 @@ eq(
   Date.parse('2026-11-28T04:17:39Z'),
 )
 eq('resetAt/读不出返回 undefined', resetAtFromMessage('rate limited, try later'), undefined)
+
+// ---------- 1c. 上游原话里的密钥必须被抹掉 ----------
+
+const secretCases = [
+  ['sk 形态', 'invalid api key: sk-abcd1234efgh5678ijkl'],
+  ['sk-proj 形态', '401 Incorrect API key provided: sk-proj-abcdefghijklmnop1234'],
+  ['Bearer JWT', 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVm'],
+  ['api_key= 形式', 'bad request: api_key=ABCDEFGH12345678XYZ'],
+  ['ghp 形态', 'ghp_1234567890abcdefghijklmnopqrstuvwxyzAB 已失效'],
+  ['32 位混合串', 'quota exceeded for account abcdef1234567890abcdef1234567890'],
+]
+const SECRET_LEFTOVER = /sk-[A-Za-z0-9]{6,}|ghp_[A-Za-z0-9]{6,}|eyJ[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._-]{10,}|api_key=[A-Za-z0-9]{8,}/i
+for (const [name, raw] of secretCases) {
+  const out = scrubSecrets(raw)
+  check(`scrub/${name} 不再含密钥`, SECRET_LEFTOVER.test(out) === false)
+  check(`scrub/${name} 保留了说明`, out.length > 0)
+}
+// 不误伤：正常报错文案必须原样留下
+eq(
+  'scrub/正常文案不动',
+  scrubSecrets('pi-ai provider "r" model "m" does not support reasoning effort "high"'),
+  'pi-ai provider "r" model "m" does not support reasoning effort "high"',
+)
+check('scrub/空值安全', scrubSecrets(undefined) === '' && scrubSecrets(null) === '')
 eq('resetAt/空串返回 undefined', resetAtFromMessage(''), undefined)
 
 // ---------- 2. 配置校验 ----------

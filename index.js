@@ -107,6 +107,30 @@ const CONFIG_CODES = new Set([
 ])
 
 /**
+ * 把上游原话里的密钥痕迹抹掉，再存进状态、再回给界面。
+ *
+ * 插件本身不读也不存密钥，但上游报错时偶尔会把整个 Authorization 或 key 片段
+ * 抄进 message（"invalid api key: sk-abcd…"）。这些 message 会落进状态文件、
+ * 并通过管理接口回给界面，所以出口处统一过一遍。
+ *
+ * @param {unknown} value - 任意上游字符串。
+ * @returns {string} 抹干净后的文本。
+ */
+export function scrubSecrets(value) {
+  if (typeof value !== 'string') return ''
+  return value
+    // 已经带前缀的常见密钥形态，整串换掉
+    .replace(/\b(?:sk|rk|pk|ak|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AIza)[-_A-Za-z0-9]{8,}/g, '[key redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, '[key redacted]')
+    // Bearer / Basic 后面的凭证
+    .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [key redacted]')
+    // 任何 "key/secret/token/password = xxxx" 形式
+    .replace(/\b(api[_-]?key|apikey|access[_-]?token|secret|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}["']?/gi, '$1=[key redacted]')
+    // 兜底：一长串高熵字符（32 位以上、混合字母数字）当成 key
+    .replace(/\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}\b/g, '[key redacted]')
+}
+
+/**
  * 把一个 finish failure 归类。
  * @param {unknown} failure - finish 里带的 LlmFailure。
  * @returns {'weekly'|'window'|'quota'|'rateLimit'|'auth'|'config'|'transient'|'other'}
@@ -692,7 +716,7 @@ class KeyPoolAdapter {
 
       const kind = classifyFailure(failure)
       const cooldownMs = this.plugin.cool(pool, member, kind, failure)
-      this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 失败（${kind}/${failure.code}），冷却 ${Math.round(cooldownMs / 1000)}s：${failure.message}`)
+      this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 失败（${kind}/${failure.code}），冷却 ${Math.round(cooldownMs / 1000)}s：${scrubSecrets(failure.message)}`)
 
       if (emitted) {
         // 已经把半截内容给了用户，不能重来；这次失败交给上层，下一轮换成员。
@@ -1148,7 +1172,7 @@ export function apply(ctx, rawConfig = {}) {
         blockedUntil: now + ms,
         kind,
         code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
-        message: typeof failure?.message === 'string' ? failure.message.slice(0, 400) : '',
+        message: scrubSecrets(failure?.message).slice(0, 400),
         label: member.label,
         pool: pool.route,
         failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
@@ -1280,7 +1304,7 @@ export function apply(ctx, rawConfig = {}) {
         status: 'fail',
         kind,
         code: typeof failure.code === 'string' ? failure.code : 'UNKNOWN',
-        message: typeof failure.message === 'string' ? failure.message.slice(0, 300) : String(failure),
+        message: scrubSecrets(typeof failure.message === 'string' ? failure.message : String(failure)).slice(0, 300),
         cooldownMs,
         elapsedMs,
       })
@@ -1322,7 +1346,7 @@ export function apply(ctx, rawConfig = {}) {
         }
         if (typeof entry.kind === 'string') row.lastKind = entry.kind
         if (typeof entry.code === 'string') row.lastCode = entry.code
-        if (typeof entry.message === 'string' && entry.message.length > 0) row.lastMessage = entry.message
+        if (typeof entry.message === 'string' && entry.message.length > 0) row.lastMessage = scrubSecrets(entry.message)
         if (typeof entry.lastOkAt === 'number') row.lastOkAt = new Date(entry.lastOkAt).toISOString()
         if (typeof entry.lastFailureAt === 'number') row.lastFailureAt = new Date(entry.lastFailureAt).toISOString()
         const capacity = capacityFor(member)
@@ -1689,7 +1713,7 @@ export function apply(ctx, rawConfig = {}) {
   if (config.panelEnabled) {
     const server = createServer((req, res) => {
       handlePanelRequest(req, res).catch((error) => {
-        sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+        sendJson(res, 500, { ok: false, error: scrubSecrets(String(error?.message ?? error)).slice(0, 300) })
       })
     })
     server.on('error', (error) => {
@@ -1918,7 +1942,7 @@ export function apply(ctx, rawConfig = {}) {
       try {
         info = await adapter.resolveModel(target.route, target.model)
       } catch (error) {
-        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        sendJson(res, 500, { ok: false, error: scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300) })
         return
       }
       const window = info?.context?.contextWindow
@@ -2014,7 +2038,7 @@ export function apply(ctx, rawConfig = {}) {
           sendJson(res, 404, { ok: false, error: `没有这个接口：${path}` })
       }
     } catch (error) {
-      plugin.log('warn', `管理页操作失败 ${path}：${error?.message ?? error}`)
+      plugin.log('warn', `管理页操作失败 ${path}：${scrubSecrets(String(error?.message ?? error))}`)
       sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
     }
   }
