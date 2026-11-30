@@ -1,0 +1,65 @@
+# llm-key-pool bundle patch
+#
+# 装好之后这个插件就能挂号池：把已经配好的几个 provider（每个带自己的
+# apiKeyEnv / 中转站）串成一条线路，额度用尽自动换下一个。
+#
+# 这里故意不预置任何号池 —— 每台机器的服务商都不一样，写死别人的路由名
+# 只会挂出一堆"服务商已删除"的成员。所以第一次装完请去界面里建：
+#
+#   设置 → 左侧「引擎」组最下面「号池」→ 右上「新建号池」
+#   （或者直接开 http://127.0.0.1:4111/ ，功能完全一样）
+#
+# 号池定义建好就落在 $DSH_HOME/llm-key-pool.json 里，重启照旧；页面改的以
+# 页面为准。想让下面配置里的 pools 重新覆盖一遍，把 reseed 打开一次。
+#
+# 注意：这里必须用 insert 形式。不带 insert 的 id 行按 loader 语法是"覆盖已有行"，
+# 目标不存在时会被静默跳过 —— 插件就永远不会出现。
+- insert:
+    - id: llm-key-pool
+      name: dsh-llm-key-pool
+      config:
+        # 管理页端口。号池的复制 / 改名 / 排序 / 增删成员都在这里做。
+        # 这个端口被别的程序占了就换个号（改完两边都用新端口）。
+        panelPort: 4111
+        # panelEnabled: false   # 不想开本地页面时关掉
+
+        # 池对外宣告的上下文窗口封顶（只往小里封，不往大里抬）。
+        # dsh 按"窗口 × 阈值比例"决定什么时候自动压缩上下文：池的真实窗口是成员的
+        # 最小值 1,000,000，不封顶就要长到 80 万 token 才动手，等于日常从不压缩。
+        # 封到 200000 之后约 16 万 token 就开始压，留足余量不撞上游天花板。
+        contextWindowCap: 200000
+
+        # ---- 想用配置文件而不是界面来定义号池，就放开下面这段 ----
+        #
+        # route: pool                     # 路由名，会出现在模型选择器的 provider 名里
+        # displayName: 号池 1              # 选择器上显示的名字，界面里随时能改
+        # model: deepseek-v4.1-flash       # 池对外宣告的唯一模型号
+        # # maxAttemptsPerRequest: 3      # 一次请求里最多试几个成员，默认等于成员数
+        # members:
+        #   - label: 主号                   # 成员名，同一池内不重名
+        #     provider: open-design         # 必须是这台机器上已配置好的路由名
+        #     model: deepseek-v4.1-flash    # 那个路由接受的模型 id
+        #     keyGroup: open-design         # 同一把 key 的多个路由写同一个组，冷却只记一次
+        #
+        # 各成员额度用完之后的冷却时长（毫秒）。默认值：
+        #   weekly     7 天        —— 周额度耗尽
+        #   window     5 小时      —— 5 小时窗口额度耗尽
+        #   quota      5 小时      —— 泛指的余额/额度不足
+        #   rateLimit  3 分钟      —— 只是限流，等一会儿就好
+        #   auth       24 小时     —— 密钥无效/未配置
+        #   config     10 分钟     —— 模型名不存在、请求体非法
+        #   transient  15 秒       —— 上游 5xx / 超时 / 传输中断
+        #   other      30 秒       —— 认不出的失败
+        # cooldown:
+        #   window: 18000000
+        #
+        # ---- 想一次定义多个号池 ----
+        # pools:
+        #   - route: pool-2
+        #     displayName: 号池 2
+        #     shareCooldown: false        # 默认 false：这个池的冷却只记在自己账上
+        #     members:
+        #       - label: 备用
+        #         provider: doubao
+        #         model: doubao-seed-evolving
+        #         keyGroup: doubao

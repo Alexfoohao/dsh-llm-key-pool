@@ -1,0 +1,424 @@
+// 客户端插件离线自测：不打开浏览器，用最小的 React 运行时把 client.js 真跑一遍。
+// 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test-client.mjs
+//
+// 验证：
+//   1. 模块以正确的 id 注册进 window.__ModuleLoader__
+//   2. factory 返回 { inject: ['slots'], apply }
+//   3. apply 注册到 settings.models.footer（DSH 模型设置页的官方插槽）
+//   4. 卡片默认收起，点箭头才展开成员表
+//   5. 成员显示冷却剩余、容量（上下文/输出/输入）、成功失败次数
+//   6. 服务商被删掉的成员显示成「服务商已删除」，并能一键清理
+//   7. 点「复制」「停用」「清理」都真的发 POST；接口挂了给提示不白屏
+
+let pass = 0
+let fail = 0
+const failures = []
+
+function check(name, condition, detail) {
+  if (condition) { pass += 1; return }
+  fail += 1
+  failures.push(`${name}${detail === undefined ? '' : ` — ${detail}`}`)
+}
+
+function eq(name, actual, expected) {
+  check(name, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 25))
+
+// ---------- 最小 React 运行时 ----------
+
+const frames = new Map()
+let frame = null
+
+function useFrame(id) {
+  if (!frames.has(id)) frames.set(id, { hooks: [], cursor: 0 })
+  const entry = frames.get(id)
+  entry.cursor = 0
+  return entry
+}
+
+const React = {
+  createElement(type, props, ...children) {
+    return { type, props: props ?? {}, children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false && c !== true) }
+  },
+  useState(initial) {
+    const entry = frame
+    const index = entry.cursor
+    entry.cursor += 1
+    if (index >= entry.hooks.length) entry.hooks[index] = typeof initial === 'function' ? initial() : initial
+    return [entry.hooks[index], (value) => {
+      entry.hooks[index] = typeof value === 'function' ? value(entry.hooks[index]) : value
+    }]
+  },
+  useEffect(fn) {
+    const index = frame.cursor
+    frame.cursor += 1
+    if (index >= frame.hooks.length) {
+      frame.hooks[index] = true
+      const cleanup = fn()
+      frame.hooks[index] = typeof cleanup === 'function' ? cleanup : true
+    }
+  },
+  useCallback(fn) {
+    frame.cursor += 1
+    return fn
+  },
+}
+
+/** 把元素树展开成只含宿主节点与文本的树；函数组件按 (位置+key) 分帧保存状态。 */
+function expand(node, key) {
+  if (node === null || node === undefined || node === false || node === true) return null
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map((child, index) => expand(child, `${key}.${index}`)).filter(child => child !== null)
+
+  if (typeof node.type === 'function') {
+    const instanceKey = `${key}|${node.type.name || 'anon'}|${node.props.key ?? ''}`
+    const previous = frame
+    frame = useFrame(instanceKey)
+    let produced
+    try {
+      produced = node.type(node.props)
+    } finally {
+      frame = previous
+    }
+    return expand(produced, `${instanceKey}*`)
+  }
+
+  return {
+    type: node.type,
+    props: node.props,
+    children: expand(node.children, key).filter(child => child !== null),
+  }
+}
+
+function render(Component) {
+  return expand({ type: Component, props: {}, children: [] }, 'root')
+}
+
+function textsOf(tree) {
+  const out = []
+  ;(function walk(node) {
+    if (node === null || node === undefined) return
+    if (typeof node === 'string') { out.push(node); return }
+    if (Array.isArray(node)) { for (const item of node) walk(item); return }
+    walk(node.children)
+  })(tree)
+  return out
+}
+
+function findAll(tree, predicate) {
+  const out = []
+  ;(function walk(node) {
+    if (node === null || node === undefined) return
+    if (typeof node === 'string') return
+    if (Array.isArray(node)) { for (const item of node) walk(item); return }
+    if (predicate(node)) out.push(node)
+    walk(node.children)
+  })(tree)
+  return out
+}
+
+const buttonText = node => textsOf(node.children).join('')
+const findButton = (tree, label) => findAll(tree, node => node.type === 'button' && buttonText(node) === label)[0]
+const startsWithButton = (tree, prefix) => findAll(tree, node => node.type === 'button' && buttonText(node).startsWith(prefix))[0]
+
+// ---------- 环境 ----------
+
+let loads = null
+globalThis.window = { __ModuleLoader__: { load(definition) { loads = definition } } }
+const realSetInterval = globalThis.setInterval
+globalThis.setInterval = () => 0
+globalThis.confirm = () => true
+globalThis.prompt = () => '副本池'
+
+const state = {
+  ok: true,
+  panelPort: 4111,
+  tools: ['llm_pool_list', 'llm_pool_status', 'llm_pool_reset', 'llm_pool_create', 'llm_pool_edit'],
+  registered: ['pool'],
+  blocked: [],
+  pools: [
+    {
+      route: 'pool',
+      displayName: '号池 1',
+      model: 'deepseek-v4.1-flash',
+      shareCooldown: false,
+      registered: true,
+      readyCount: 1,
+      coolingCount: 1,
+      deadCount: 1,
+      nextRecoverySeconds: 3120,
+      reasoning: { efforts: [{ id: 'low', name: 'low' }, { id: 'medium', name: 'medium' }], defaultEffort: 'low' },
+      members: [
+        {
+          label: 'open-design-foooolare', provider: 'open-design-foooolare', model: 'deepseek-v4.1-flash',
+          enabled: true, available: true, cooling: false, ready: true, okCount: 3, failCount: 0,
+          reasoningEfforts: ['low', 'medium'], reasoningEffort: 'low',
+          capacity: { contextWindow: 1048576, maxTokens: 8192, input: ['text', 'image'] },
+        },
+        {
+          label: 'open-design', provider: 'open-design', model: 'deepseek-v4.1-flash',
+          enabled: true, available: true, cooling: true, coolingSecondsLeft: 3120, lastKind: 'quota', ready: false,
+          okCount: 0, failCount: 1, lastMessage: 'insufficient_balance coding_plan_exhausted',
+          capacity: { contextWindow: 1048576, input: ['text', 'image'] },
+        },
+        {
+          label: 'linerouter', provider: 'linerouter', model: 'deepseek-v4.1-flash',
+          enabled: true, available: false, cooling: false, ready: false, okCount: 0, failCount: 0,
+        },
+      ],
+    },
+    {
+      route: 'pool-2',
+      displayName: '备用池',
+      model: 'BackupOGM',
+      shell: 'pool',
+      shellTitle: '号池 1',
+      shareCooldown: false,
+      registered: true,
+      readyCount: 1,
+      coolingCount: 0,
+      deadCount: 0,
+      nextRecoverySeconds: null,
+      members: [
+        {
+          label: 'doubao', provider: 'doubao', model: 'doubao-seed-evolving',
+          enabled: true, available: true, cooling: false, ready: true, okCount: 0, failCount: 0,
+          capacity: { contextWindow: 1000000, input: ['text', 'image'] },
+        },
+      ],
+    },
+  ],
+}
+
+const candidates = {
+  ok: true,
+  providers: [
+    { route: 'open-design-foooolare', name: 'open-design-foooolare', models: [{ id: 'deepseek-v4.1-flash', contextWindow: 1048576 }] },
+    { route: 'bb-api', name: '贝贝', models: [{ id: 'gpt-6.2-sol' }] },
+  ],
+}
+
+const calls = []
+globalThis.fetch = async (url, options) => {
+  calls.push({ url, method: options?.method ?? 'GET', body: options?.body })
+  const path = String(url).replace('http://127.0.0.1:4111', '')
+  const payload = path === '/api/state' ? state : path === '/api/candidates' ? candidates : { ok: true, result: {} }
+  return { status: 200, json: async () => payload }
+}
+
+// ---------- 跑 ----------
+
+await import('./client.js')
+
+check('注册了模块', loads !== null)
+eq('模块 id 是包名', loads.id, 'dsh-llm-key-pool')
+
+const mod = loads.factory((name) => {
+  if (name === 'react') return React
+  throw new Error(`unexpected require: ${name}`)
+})
+
+eq('inject 只声明 slots', (mod.inject || []).join(','), 'slots')
+eq('apply 是函数', typeof mod.apply, 'function')
+
+const registered = []
+const injected = []
+mod.apply({
+  slots: {
+    inject(name, callback) {
+      injected.push(name)
+      callback()
+      return () => {}
+    },
+    register(options, Component) {
+      registered.push({ options, Component })
+      return () => {}
+    },
+  },
+})
+
+// 两处都注册：DSH 原生「模型」页底部的官方座位，以及独立设置分区（DS Bot 里靠它露面）。
+eq('inject 了两个插槽', injected.join(','), 'settings.models.footer,settings.section')
+eq('注册了两个插槽', registered.length, 2)
+eq('第一个插槽名正确', registered[0].options.name, 'settings.models.footer')
+eq('第一个插槽 id 正确', registered[0].options.id, 'llm-key-pool')
+eq('第二个插槽名正确', registered[1].options.name, 'settings.section')
+eq('第二个插槽 id 正确', registered[1].options.id, 'llm-key-pool')
+eq('第二个插槽标签是「号池」', registered[1].options.label(), '号池')
+eq('组件是函数', typeof registered[0].Component, 'function')
+
+const Component = registered[0].Component
+render(Component)
+await settle()
+let tree = render(Component)
+
+// ---- 收起状态 ----
+const collapsed = textsOf(tree).join(' ')
+check('渲染出「号池（自动切换）」', collapsed.includes('号池（自动切换）'), collapsed.slice(0, 160))
+check('读到号池数量', collapsed.includes('2 个号池'), collapsed.slice(0, 160))
+check('同壳子的池归到一组', collapsed.includes('2 个小池'), collapsed.slice(0, 260))
+check('两个池各有一张卡', findAll(tree, node => node.type === 'button' && buttonText(node) === '复制').length === 2)
+check('概要里有可用数', collapsed.includes('1 可用'), collapsed.slice(0, 220))
+check('概要里有冷却数', collapsed.includes('1 冷却'), collapsed.slice(0, 220))
+check('概要里有已删除数', collapsed.includes('1 已删除'), collapsed.slice(0, 240))
+check('概要里有最近恢复时间', collapsed.includes('52 分'), collapsed.slice(0, 260))
+check('概要里露出对外唯一模型号', collapsed.includes('deepseek-v4.1-flash'), collapsed.slice(0, 300))
+check('收起时提醒有失效成员', collapsed.includes('指向已经被删掉的服务商'), collapsed.slice(0, 300))
+const nameInputs = findAll(tree, node => node.type === 'input' && typeof node.props.value === 'string')
+check('池名显示在可编辑输入框里', nameInputs.some(input => input.props.value === '号池 1'), nameInputs.map(i => i.props.value).join(','))
+check('收起时不渲染成员表', findAll(tree, node => node.type === 'table').length === 0)
+check('收起时没有成员按钮', findButton(tree, '停用') === undefined)
+
+// ---- 展开 ----
+const expandButton = findButton(tree, '▸')
+check('有展开箭头', expandButton !== undefined)
+expandButton.props.onClick()
+await settle()
+tree = render(Component)
+
+const expanded = textsOf(tree).join(' ')
+check('展开后渲染成员表', findAll(tree, node => node.type === 'table').length === 1)
+check('展开后能看到成员', expanded.includes('open-design-foooolare'), expanded.slice(0, 400))
+check('冷却显示剩余时间', expanded.includes('52 分'), expanded.slice(0, 400))
+check('容量显示上下文与输出', expanded.includes('上下文 1M') && expanded.includes('输出 8K'), expanded.slice(0, 500))
+check('容量显示输入类型', expanded.includes('文本/图片'), expanded.slice(0, 500))
+check('统计显示成功次数', expanded.includes('成功 3'), expanded.slice(0, 500))
+check('失败原因可见', expanded.includes('insufficient_balance') || expanded.includes('quota'), expanded.slice(0, 600))
+check('被删的服务商标出来', expanded.includes('服务商已删除'), expanded.slice(0, 600))
+check('找到收起箭头', findButton(tree, '▾') !== undefined)
+
+// 对外模型号可改：展开后有个输入框带着当前号
+const modelInput = findAll(tree, node => node.type === 'input' && node.props.value === 'deepseek-v4.1-flash')[0]
+check('展开后有对外模型号的输入框', modelInput !== undefined, findAll(tree, node => node.type === 'input').map(i => String(i.props.value)).join(','))
+if (modelInput !== undefined) {
+  modelInput.props.onChange({ target: { value: 'my-model' } })
+  tree = render(Component)
+  const saveButton = findButton(tree, '保存')
+  check('改名后出现可用的「保存」按钮', saveButton !== undefined && saveButton.props.disabled === false)
+  if (saveButton !== undefined) {
+    saveButton.props.onClick()
+    await settle()
+    const post = calls.filter(c => c.url.endsWith('/api/pool/model') && c.method === 'POST').at(-1)
+    check('保存发了 POST /api/pool/model', post !== undefined)
+    if (post !== undefined) eq('带上新的模型号', JSON.parse(post.body).model, 'my-model')
+  }
+}
+
+// ---- 操作要真的发 POST ----
+const toggleButton = findButton(tree, '停用')
+check('找得到成员「停用」按钮', toggleButton !== undefined)
+if (toggleButton !== undefined) {
+  toggleButton.props.onClick()
+  await settle()
+  const post = calls.filter(c => c.url.endsWith('/api/member/toggle') && c.method === 'POST').at(-1)
+  check('停用发了 POST /api/member/toggle', post !== undefined)
+  if (post !== undefined) {
+    const body = JSON.parse(post.body)
+    eq('停用带成员标签', body.label, 'open-design-foooolare')
+    eq('停用把 enabled 置假', body.enabled, false)
+  }
+}
+
+tree = render(Component)
+const pruneButton = startsWithButton(tree, '清理 1 个失效成员')
+check('有「清理失效成员」按钮', pruneButton !== undefined, textsOf(tree).slice(0, 300).join(' | '))
+if (pruneButton !== undefined) {
+  pruneButton.props.onClick()
+  await settle()
+  const post = calls.filter(c => c.url.endsWith('/api/pool/prune') && c.method === 'POST').at(-1)
+  check('清理发了 POST /api/pool/prune', post !== undefined)
+  if (post !== undefined) eq('清理带上池路由', JSON.parse(post.body).route, 'pool')
+}
+
+tree = render(Component)
+const copyButton = findButton(tree, '复制')
+check('找得到「复制」按钮', copyButton !== undefined)
+if (copyButton !== undefined) {
+  copyButton.props.onClick()
+  await settle()
+  const post = calls.filter(c => c.url.endsWith('/api/pool/create') && c.method === 'POST').at(-1)
+  check('复制发了 POST /api/pool/create', post !== undefined)
+  if (post !== undefined) eq('复制用当前池当来源', JSON.parse(post.body).from, 'pool')
+}
+
+// ---- 思考档位 ----
+check('卡片头显示池支持的档位', expanded.includes('思考 low/medium'), expanded.slice(0, 400))
+const effortSelects = findAll(tree, node => node.type === 'select' && node.props.value === 'low')
+check('成员行有档位下拉且选中当前档位', effortSelects.length >= 1, findAll(tree, node => node.type === 'select').map(s => String(s.props.value)).join(','))
+if (effortSelects.length > 0) {
+  const options = findAll(effortSelects[0], node => node.type === 'option').map(option => option.props.value)
+  check('档位下拉有「跟随」和档位项', options.includes('') && options.includes('medium'), options.join(','))
+  effortSelects[0].props.onChange({ target: { value: 'medium' } })
+  await settle()
+  const post = calls.filter(c => c.url.endsWith('/api/member/reasoning') && c.method === 'POST').at(-1)
+  check('改档位发了 POST /api/member/reasoning', post !== undefined)
+  if (post !== undefined) {
+    const body = JSON.parse(post.body)
+    eq('带上成员标签', body.label, 'open-design-foooolare')
+    eq('带上新档位', body.reasoningEffort, 'medium')
+  }
+}
+
+// ---- 手动检测 ----
+tree = render(Component)
+const probeButtons = findAll(tree, node => node.type === 'button' && buttonText(node) === '检测')
+check('展开后每个成员都有检测按钮', probeButtons.length === 3, `实际 ${probeButtons.length}`)
+const probeButton = findButton(tree, '检测')
+if (probeButton !== undefined) {
+  probeButton.props.onClick()
+  await settle()
+  const post = calls.filter(c => c.url.endsWith('/api/member/probe') && c.method === 'POST').at(-1)
+  check('检测发了 POST /api/member/probe', post !== undefined)
+  if (post !== undefined) {
+    const body = JSON.parse(post.body)
+    eq('检测带池路由', body.route, 'pool')
+    eq('检测带成员标签', body.label, 'open-design-foooolare')
+    eq('检测强制绕过节流窗', body.force, true)
+  }
+}
+
+// 探针结论渲染：state 挂上 ok / fail 两种结论后要看得见
+state.pools[0].members[0].probe = { status: 'ok', at: Date.now(), elapsedMs: 1234, sample: 'pong' }
+state.pools[0].members[1].probe = { status: 'fail', at: Date.now(), kind: 'quota', code: 'QUOTA', message: '还是用尽' }
+tree = render(Component)
+const probeTextAll = textsOf(tree).join(' ')
+check('渲染检测通过结论', probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
+check('渲染检测未恢复结论', probeTextAll.includes('检测未恢复'), probeTextAll.slice(0, 600))
+
+// ---- 服务商下拉 ----
+const selects = findAll(tree, node => node.type === 'select')
+check('有服务商与模型下拉', selects.length >= 2, `实际 ${selects.length}`)
+const providerSelect = selects.find(node => {
+  const options = findAll(node, item => item.type === 'option').map(option => option.props.value)
+  return options.includes('bb-api')
+})
+check('找到服务商下拉', providerSelect !== undefined)
+if (providerSelect !== undefined) {
+  const options = findAll(providerSelect, node => node.type === 'option').map(option => option.props.value)
+  check('服务商下拉不含号池自己', !options.includes('pool'), options.join(','))
+}
+
+// ---- 接口挂了 → 有提示 ----
+{
+  frames.clear()
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/api/state')) throw new Error('connection refused')
+    return { status: 200, json: async () => ({ ok: true, providers: [] }) }
+  }
+  render(Component)
+  await settle()
+  const brokenText = textsOf(render(Component)).join(' ')
+  check('接口挂了显示提示而不是崩溃', brokenText.includes('连不上号池服务'), brokenText.slice(0, 200))
+}
+
+globalThis.setInterval = realSetInterval
+delete globalThis.window
+
+console.log(`\nPASS ${pass}  FAIL ${fail}`)
+if (fail > 0) {
+  console.log('\n失败明细：')
+  for (const line of failures) console.log(`  - ${line}`)
+  process.exit(1)
+}

@@ -1,0 +1,2226 @@
+// llm-key-pool — DeepSeek Harness 插件：把多个已配置的模型路由（每个可以带自己的
+// apiKeyEnv / 中转站）串成一个"号池"，每个号池注册成一条独立的 provider route。
+// DSH 的每次模型请求都由它所在的号池决定发给哪个成员；某个成员额度用尽（5 小时
+// 窗口 / 周额度 / 限流 / 密钥失效）时自动跳过它，过一段时间（或手动清零）再放回来。
+//
+// 多号池（本文件的主结构）：
+//   一个插件实例可以同时挂 N 个号池，每个号池有自己的成员列表、自己的顺序、自己的
+//   冷却账本。号池之间默认**互不干扰**：同一个上游 key 在 A 池被冷却，不影响 B 池
+//   继续试它（因为要的是"多个独立的号池可以互相切换"）。想让两个池共享同一份冷却
+//   真相时，把那个池的 shareCooldown 打开即可。
+//
+//   增删号池走 registerAdapter 的"一条路由一个句柄"，可以在 DSH 运行中即时生效，
+//   不需要重启；号池定义落在 statePath 里，重启后照旧。
+//
+// 设计要点（都是实测约束，不是偏好）：
+//
+//   1. 只做"路由聚合"，不持有任何密钥。成员是 dsh 里已经存在的 provider route，
+//      密钥由那个 route 自己的 apiKeyEnv 解析 —— 本插件不读、不存、不打印密钥。
+//   2. 失败判定只看 finish 里的 failure.code / status，外加中转站常见的中英文
+//      额度文案兜底；不解析正常响应内容。
+//   3. 一次尝试里只要已经吐出过任何 chunk 就不再切换（半截内容收不回来），但照样
+//      把该成员标记冷却 —— 最坏情况是"这一轮报一次错，下一轮自动好"。一个 chunk
+//      都没吐就失败的，当场切下一个成员，用户看不到错误。
+//   4. 冷却按"号池 + 密钥组"记账：同一个池里几个路由共用一个 key 时只冷却一次；
+//      不同池之间默认各记各的。
+//   5. 冷却状态落盘到 $DSH_HOME/llm-key-pool.json，重启 DSH 不会忘记。
+//   6. 全部成员都冷却时，providerRetryPolicy 让 dsh-llm-retry 继续重试；冷却结束
+//      后的下一次重试就会成功，用户不需要重发消息。
+
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+export const name = 'llm-key-pool'
+export const inject = ['llm']
+
+const STATE_VERSION = 2
+const DEFAULT_ROUTE = 'pool'
+const DEFAULT_DISPLAY_NAME = '号池 1'
+/**
+ * 池对外宣告的模型编号。前端只看到这一个号；池内成员各自用自己真实的模型 id，
+ * 换成员对上层透明。默认沿用 deepseek-v4.1-flash，老会话与默认模型配置不用改。
+ */
+const DEFAULT_PUBLIC_MODEL = 'deepseek-v4.1-flash'
+const DEFAULT_PANEL_PORT = 4111
+/** provider route 允许的字符：路由名会进设置页和 URL 之外的地方，保守一点。 */
+const ROUTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+/** 失败类别 → 冷却时长表的键。 */
+const KIND_KEYS = ['weekly', 'window', 'quota', 'rateLimit', 'auth', 'config', 'transient', 'other']
+
+/** 思考档位的展示顺序（dsh 认的那一套）。 */
+const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * 算"已经给了用户内容"的分块类型。这些一旦发出去就收不回来，所以出现任何一个
+ * 之后就不能再换成员；usage 之类的元数据不算。
+ */
+const CONTENT_CHUNKS = new Set(['block-start', 'text-delta', 'reasoning-delta', 'tool-call-delta', 'block-end'])
+
+/** 各类失败的默认冷却时长（毫秒）。 */
+const DEFAULT_COOLDOWN_MS = {
+  weekly: 7 * 24 * 60 * 60 * 1000,
+  window: 5 * 60 * 60 * 1000,
+  quota: 5 * 60 * 60 * 1000,
+  rateLimit: 3 * 60 * 1000,
+  auth: 24 * 60 * 60 * 1000,
+  config: 10 * 60 * 1000,
+  transient: 15 * 1000,
+  other: 30 * 1000,
+}
+
+/** 手动「检测」探针的最小请求：一句话，max_tokens 压到最低，能回字就说明额度还在。 */
+const PROBE_MAX_TOKENS = 8
+/** 一次探针的最长等待，避免上游卡死时界面一直转圈。 */
+const PROBE_TIMEOUT_MS = 30 * 1000
+/** 探针结果在状态里保留多久；过期后界面不再显示旧结论。 */
+const PROBE_RESULT_TTL_MS = 15 * 60 * 1000
+/** 同一个成员两次探针之间的最小间隔，防止连点刷爆额度。 */
+const PROBE_MIN_GAP_MS = 5 * 1000
+
+/** 周额度文案。 */
+const WEEKLY_PATTERN = /(?:weekly|per[\s_-]*week|7[\s_-]*day|周额度|本周额度|每周(?:额度|上限|限额)|周上限|按周)/i
+/** 5 小时 / 小时级窗口文案。 */
+const WINDOW_PATTERN = /(?:(?:5|五)[\s_-]*(?:个)?[\s_-]*(?:小时|h(?![a-z])|hour)|rolling[\s_-]*(?:5|five)[\s_-]*hour|(?:hourly|每小时|小时级)[\s_-]*(?:limit|额度|限额|窗口)|小时(?:级)?(?:额度|限额|窗口)|窗口额度)/i
+/** 额度 / 余额耗尽文案。 */
+const QUOTA_PATTERN = /(?:insufficient[\s_-]*(?:quota|balance|credits?)|quota[\s_-]*(?:exceeded|exhausted|reached)|(?:exceed(?:ed|s)?|over)[\s_-]*(?:your[\s_-]*)?(?:quota|limit)|out[\s_-]+of[\s_-]+(?:credits?|budget)|余额不足|额度(?:已)?(?:用尽|耗尽|不足|用完|超限)|(?:超出|超过).{0,8}(?:额度|限额)|配额(?:已)?(?:用尽|耗尽|不足))/i
+/** 限流文案。 */
+const RATE_LIMIT_PATTERN = /(?:rate[\s_-]*limit|too[\s_-]*many[\s_-]*requests|频率限制|请求(?:过于|太)频繁|限流)/i
+/** 鉴权文案。 */
+const AUTH_PATTERN = /(?:unauthori[sz]ed|invalid[\s_-]*(?:api[\s_-]*)?key|incorrect[\s_-]*api[\s_-]*key|invalid[\s_-]*token|authentication[\s_-]*fail|密钥(?:无效|错误|失效|不存在)|鉴权失败|未授权)/i
+/** 配置错误（模型名不存在、请求体非法）类代码前缀。 */
+const CONFIG_CODES = new Set([
+  'UNKNOWN_MODEL',
+  'INVALID_REQUEST',
+  'INVALID_CONFIG',
+  'INVALID_MODEL_CONTEXT',
+  'INVALID_MODEL_INFO',
+  'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'MODEL_UNSUPPORTED',
+  'CONTEXT_WINDOW_EXCEEDED',
+])
+
+/**
+ * 把一个 finish failure 归类。
+ * @param {unknown} failure - finish 里带的 LlmFailure。
+ * @returns {'weekly'|'window'|'quota'|'rateLimit'|'auth'|'config'|'transient'|'other'}
+ */
+export function classifyFailure(failure) {
+  const code = typeof failure?.code === 'string' ? failure.code : ''
+  const status = typeof failure?.status === 'number' ? failure.status : undefined
+  // 有的适配器把状态只写在 code 里（HTTP_402 / HTTP_429），没有 status 字段。
+  const codeStatus = (() => {
+    const hit = /^HTTP_(\d{3})$/.exec(code)
+    return hit === null ? undefined : Number(hit[1])
+  })()
+  const effectiveStatus = status ?? codeStatus
+  const message = typeof failure?.message === 'string' ? failure.message : ''
+  const detail = `${code} ${message}`
+
+  // 代码能定案时先用代码；但"额度"类必须在代码之外再看文案，因为同一个 429
+  // 既可能是限流，也可能是 5 小时窗口或周额度用尽，冷却时长差三个数量级。
+  // 403 同理：中转站常用 403 表示额度用尽，直接按鉴权处理会把冷却设成 24 小时。
+  if (code === 'ACCOUNT_QUOTA' || code === 'QUOTA' || code === 'RATE_LIMIT'
+    || effectiveStatus === 402 || effectiveStatus === 429
+    || WEEKLY_PATTERN.test(detail) || WINDOW_PATTERN.test(detail) || QUOTA_PATTERN.test(detail)) {
+    if (WEEKLY_PATTERN.test(detail)) return 'weekly'
+    if (WINDOW_PATTERN.test(detail)) return 'window'
+    if (QUOTA_PATTERN.test(detail)) return 'quota'
+    if (code === 'RATE_LIMIT' || effectiveStatus === 429) return 'rateLimit'
+    return 'quota'
+  }
+  if (
+    code === 'AUTH'
+    || code === 'INVALID_CREDENTIAL'
+    || code === 'MISSING_CREDENTIAL'
+    || code === 'ACCOUNT_SIGN_IN_REQUIRED'
+    || code === 'ACCOUNT_TOKEN_INVALID'
+    || effectiveStatus === 401
+    || effectiveStatus === 403
+  ) return 'auth'
+  if (CONFIG_CODES.has(code)) return 'config'
+  if (code === 'SERVER' || code === 'TIMEOUT' || code === 'TRANSPORT' || code === 'STREAM_CLOSED' || code === 'EMPTY_RESPONSE') return 'transient'
+
+  // 中转站常把额度写成 403/429 + 一句中文，code 退化成 HTTP_xxx 或 PI_AI_ERROR，
+  // 所以文案是最后一道判据，顺序不能反：周 → 5 小时 → 额度 → 限流 → 鉴权。
+  if (WEEKLY_PATTERN.test(message) && /(?:limit|额度|quota|exceed|用尽|耗尽|上限)/i.test(message)) return 'weekly'
+  if (WINDOW_PATTERN.test(message)) return 'window'
+  if (QUOTA_PATTERN.test(message)) return 'quota'
+  if (RATE_LIMIT_PATTERN.test(message)) return 'rateLimit'
+  if (AUTH_PATTERN.test(message)) return 'auth'
+  if (effectiveStatus === 400 || effectiveStatus === 404 || effectiveStatus === 422) return 'config'
+  if (effectiveStatus !== undefined && effectiveStatus >= 500) return 'transient'
+  return 'other'
+}
+
+function asString(value, fallback) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : fallback
+}
+
+function asPositiveNumber(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+/** 上游在错误里给出"什么时候恢复"的几种写法。 */
+const RESET_PATTERNS = [
+  // reset_at / resets / reset at / 恢复时间 后面跟一个 ISO 时刻
+  /reset[^0-9]{0,24}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)/i,
+  /(?:恢复|重置)[^0-9]{0,8}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)/,
+]
+
+/**
+ * 从错误文案里读上游自己给的恢复时刻。中转站经常在 402/429 里带一个
+ * `reset_at`，用它比猜冷却时长准得多 —— 到点就自动放回来。
+ * @param {unknown} message - 失败信息原文。
+ * @returns {number|undefined} 毫秒时间戳，解析不出来就 undefined。
+ */
+export function resetAtFromMessage(message) {
+  if (typeof message !== 'string' || message.length === 0) return undefined
+  for (const pattern of RESET_PATTERNS) {
+    const hit = pattern.exec(message)
+    if (hit === null) continue
+    const raw = hit[1].replace(' ', 'T')
+    const withZone = /Z$|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`
+    const parsed = Date.parse(withZone)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+// ---------- 配置校验 ----------
+
+/**
+ * 校验一个号池的定义。产出的对象就是运行期唯一认的结构：成员数组的顺序就是
+ * 试成员的顺序，所以"设置顺序"这件事不需要额外字段。
+ * @param {Record<string, unknown>} raw - 配置里给的一个池。
+ * @param {number} index - 在配置里的位置，用来生成默认路由名。
+ * @param {Set<string>} takenRoutes - 已经被占用的路由名。
+ */
+export function resolvePool(raw, index, takenRoutes = new Set()) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError(`llm-key-pool: config.pools[${index}] must be an object`)
+  }
+  let route = asString(raw.route, undefined)
+  if (route === undefined) route = index === 0 ? DEFAULT_ROUTE : `pool-${index + 1}`
+  if (!ROUTE_PATTERN.test(route)) {
+    throw new Error(`llm-key-pool: 号池路由名 "${route}" 只能用字母、数字、点、下划线、连字符，且以字母或数字开头`)
+  }
+  if (takenRoutes.has(route)) throw new Error(`llm-key-pool: 号池路由名 "${route}" 重复`)
+
+  const displayName = asString(raw.displayName, index === 0 ? DEFAULT_DISPLAY_NAME : `号池 ${index + 1}`)
+
+  const rawMembers = Array.isArray(raw.members) ? raw.members : []
+  if (rawMembers.length === 0) {
+    throw new Error(`llm-key-pool: 号池 "${route}" 的 members 至少要有一个 { provider, model } 成员`)
+  }
+
+  const seenLabels = new Set()
+  const members = rawMembers.map((entry, memberIndex) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new TypeError(`llm-key-pool: 号池 "${route}" 的 members[${memberIndex}] must be an object`)
+    }
+    const provider = asString(entry.provider, undefined)
+    if (provider === undefined) {
+      throw new Error(`llm-key-pool: 号池 "${route}" 的 members[${memberIndex}].provider is required`)
+    }
+    if (provider === route) {
+      throw new Error(`llm-key-pool: 号池 "${route}" 的成员不能指向自己`)
+    }
+    const model = asString(entry.model, undefined)
+    if (model === undefined) {
+      throw new Error(`llm-key-pool: 号池 "${route}" 的 members[${memberIndex}].model is required`)
+    }
+    let label = asString(entry.label, provider)
+    if (seenLabels.has(label)) {
+      let suffix = 2
+      while (seenLabels.has(`${label}#${suffix}`)) suffix += 1
+      label = `${label}#${suffix}`
+    }
+    seenLabels.add(label)
+    return {
+      label,
+      provider,
+      model,
+      // 同一个池里共用同一把 key 的成员写同一个 keyGroup，冷却只记一次，不会几
+      // 个路由轮着把同一份额度烧三遍。
+      keyGroup: asString(entry.keyGroup, label),
+      reasoningEffort: entry.reasoningEffort,
+      weight: asPositiveNumber(entry.weight, 1),
+      enabled: entry.enabled !== false,
+    }
+  })
+
+  return {
+    route,
+    displayName,
+    // 对外唯一模型号。成员各自的 model 只在这个池内部用。
+    model: asString(raw.model, DEFAULT_PUBLIC_MODEL),
+    // 纯显示用的壳子名：界面把同一个壳子下的池归到一组里，不影响路由注册。
+    // 不写时按路由根自动推（pool / pool-2 / pool-3 归到 pool），克隆出来的池
+    // 自然落进同一个壳子。
+    shell: asString(raw.shell, undefined),
+    members,
+    // false = 这个池的冷却只记在自己账上（默认）；true = 与同 keyGroup 的其他池共享。
+    shareCooldown: raw.shareCooldown === true,
+  }
+}
+
+/**
+ * 校验并归一化插件配置。支持两种写法：老的"顶层 route/members 一个池"，以及
+ * "pools: [...] 多个池"。两者可以同时写，顶层那个排第一。
+ * @param {Record<string, unknown>} config - patch 里给的原始配置。
+ */
+export function resolveConfig(config = {}) {
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    throw new TypeError('llm-key-pool: config must be an object')
+  }
+
+  const rawPools = []
+  if (config.route !== undefined || config.members !== undefined || config.displayName !== undefined) {
+    rawPools.push({
+      route: config.route,
+      displayName: config.displayName,
+      model: config.model,
+      members: config.members,
+      shareCooldown: config.shareCooldown,
+    })
+  }
+  if (Array.isArray(config.pools)) rawPools.push(...config.pools)
+  // 一个池都没有也要能装起来：新用户第一次装的时候本来就没池，让他进设置页
+  // 自己建第一个池，比启动即报错强。没有池就什么都不注册，插件安静待着。
+
+  const takenRoutes = new Set()
+  const pools = []
+  rawPools.forEach((raw, index) => {
+    const pool = resolvePool(raw, index, takenRoutes)
+    takenRoutes.add(pool.route)
+    pools.push(pool)
+  })
+
+  // 成员只能指向真服务商，不能指向任何一个号池 —— 否则会绕成环。
+  for (const pool of pools) {
+    for (const member of pool.members) {
+      if (takenRoutes.has(member.provider)) {
+        throw new Error(`llm-key-pool: 号池 "${pool.route}" 的成员 "${member.provider}" 也是一个号池路由，不能嵌套`)
+      }
+    }
+  }
+
+  const rawCooldown = (config.cooldown !== null && typeof config.cooldown === 'object') ? config.cooldown : {}
+  const cooldown = {}
+  for (const key of KIND_KEYS) cooldown[key] = asPositiveNumber(rawCooldown[key], DEFAULT_COOLDOWN_MS[key])
+
+  return {
+    pools,
+    cooldown,
+    statePath: asString(config.statePath, join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'llm-key-pool.json')),
+    // 一次请求里最多试几个成员（含首个）。默认等于成员数：一轮之内把所有成员
+    // 都试一遍，用户最多等"成员数"次失败。单个池可以用 pool.maxAttemptsPerRequest 覆盖。
+    maxAttemptsPerRequest: Math.max(1, Math.trunc(asPositiveNumber(config.maxAttemptsPerRequest, 16))),
+    skipCoolingMembers: config.skipCoolingMembers !== false,
+    /**
+     * 池对外宣告的上下文窗口再加一道上限。dsh 按"窗口 × 阈值比例"决定什么时候
+     * 自动压缩上下文：窗口报 1,000,000 就意味着要长到 80 万 token 才压。
+     * 想早点压（留足余量、别撞上游天花板）就在这里封顶，例如 200000。
+     * 只往小里封、不往大里抬 —— 抬大了会撑爆真成员。
+     */
+    contextWindowCap: asPositiveNumber(config.contextWindowCap, undefined),
+    /** true = 启动时忽略状态文件里的号池定义，用配置里的重新种一遍。 */
+    reseed: config.reseed === true,
+    panelPort: Math.trunc(asPositiveNumber(config.panelPort, DEFAULT_PANEL_PORT)),
+    panelEnabled: config.panelEnabled !== false,
+  }
+}
+
+// ---------- 状态（落盘） ----------
+
+function emptyState() {
+  return { version: STATE_VERSION, pools: {}, groups: {} }
+}
+
+function readState(path) {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || parsed.version !== STATE_VERSION) return emptyState()
+    if (parsed.pools === null || typeof parsed.pools !== 'object') return emptyState()
+    if (parsed.groups === null || typeof parsed.groups !== 'object') return emptyState()
+    return {
+      version: STATE_VERSION,
+      pools: { ...parsed.pools },
+      groups: { ...parsed.groups },
+    }
+  } catch {
+    // 文件不存在、被手改坏、或读到半截：都当空状态重来。绝不能因为状态文件
+    // 坏了就让整条模型路由装不上。
+    return emptyState()
+  }
+}
+
+function writeState(path, state) {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.tmp`
+    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    renameSync(tmp, path)
+  } catch {
+    // 落盘失败只影响"重启后还记得"这件事，当前进程内的冷却照样有效。
+  }
+}
+
+/** 号池定义转成可落盘的样子（去掉函数、保持顺序）。 */
+function poolRecord(pool, order) {
+  return {
+    route: pool.route,
+    displayName: pool.displayName,
+    model: pool.model,
+    ...(typeof pool.shell === 'string' && pool.shell.length > 0 ? { shell: pool.shell } : {}),
+    shareCooldown: pool.shareCooldown === true,
+    order,
+    members: pool.members.map(member => ({
+      label: member.label,
+      provider: member.provider,
+      model: member.model,
+      keyGroup: member.keyGroup,
+      ...(member.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort }),
+      weight: member.weight,
+      enabled: member.enabled !== false,
+    })),
+  }
+}
+
+function poolFromRecord(record) {
+  return {
+    route: record.route,
+    displayName: asString(record.displayName, record.route),
+    model: asString(record.model, DEFAULT_PUBLIC_MODEL),
+    ...(typeof record.shell === 'string' && record.shell.length > 0 ? { shell: record.shell } : {}),
+    shareCooldown: record.shareCooldown === true,
+    members: (Array.isArray(record.members) ? record.members : []).map(member => ({
+      label: asString(member?.label, String(member?.provider ?? 'member')),
+      provider: String(member?.provider ?? ''),
+      model: String(member?.model ?? ''),
+      keyGroup: asString(member?.keyGroup, asString(member?.label, String(member?.provider ?? 'member'))),
+      ...(member?.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort }),
+      weight: asPositiveNumber(member?.weight, 1),
+      enabled: member?.enabled !== false,
+    })).filter(member => member.provider.length > 0 && member.model.length > 0),
+  }
+}
+
+// ---------- 号池适配器 ----------
+
+/**
+ * 号池适配器：结构性地实现 dsh-llm 的 LlmAdapter 契约。一个实例同时服务 N 条
+ * 路由；每个方法都带着"这是哪条路由"的参数进来，按路由去 store 里找那个池。
+ * 用结构实现而不是继承，是为了不 import 第二份 @deepseek-ai/dsh-llm。
+ */
+class KeyPoolAdapter {
+  constructor(plugin) {
+    this.plugin = plugin
+  }
+
+  providerInfo(route) {
+    const pool = this.plugin.pool(route)
+    return { id: route, name: pool === undefined ? route : pool.displayName }
+  }
+
+  /**
+   * 让 dsh-llm-retry 在"所有成员都冷却"时继续重试：额度、限流、鉴权都纳入可
+   * 重试集合，重试次数按成员数放大 —— 冷却结束后的那次重试就会成功。
+   */
+  providerRetryPolicy(route) {
+    const pool = this.plugin.pool(route)
+    const memberCount = pool === undefined ? 1 : Math.max(1, pool.members.length)
+    return {
+      mode: 'normal',
+      maxRetries: Math.max(3, memberCount * 2),
+      retryableCodes: [
+        'QUOTA',
+        'ACCOUNT_QUOTA',
+        'RATE_LIMIT',
+        'AUTH',
+        'INVALID_CREDENTIAL',
+        'EMPTY_RESPONSE',
+        'SERVER',
+        'TIMEOUT',
+        'TRANSPORT',
+        'STREAM_CLOSED',
+      ],
+      backoff: { initialDelayMs: 1000, maxDelayMs: 30000, jitterRatio: 0.2 },
+    }
+  }
+
+  /**
+   * 图片计价。dsh 的 tokenMeter 每次测量都会**同步**调它，而测量是压缩上下文、
+   * 算用量百分比的前置步骤；平台里这一行没有可选链
+   * （`adapters.get(p)?.adapter.imageRequestPricing(p, m)`），适配器上缺这个方法
+   * 就是一个 TypeError —— 用户看到的是"切换模型时无法压缩对话"。
+   *
+   * 转发给第一个候选成员；成员都没声明就返回 undefined（平台退回自己的中性估算）。
+   */
+  imageRequestPricing(route, model) {
+    void model
+    return this.plugin.delegateCapability(route, 'imageRequestPricing')
+  }
+
+  /** 图片投送目标（尺寸 / 字节上限）。成员没实现就按平台默认，原样送。 */
+  imageRequestTarget(route, model, image) {
+    void model
+    const target = this.plugin.delegateCapability(route, 'imageRequestTarget', image)
+    if (target !== undefined) return target
+    return { width: image.width, height: image.height, maxBytes: image.bytes }
+  }
+
+  /**
+   * 池对外只宣告**一个**模型编号。前端（模型选择器、会话设置）永远只认这一个号，
+   * 池内换哪个成员、成员各自真实的模型 id 是什么，都在后台完成 —— 这样额度用完
+   * 换线路时，用户不需要重新选模型。
+   *
+   * 元信息取可用成员的公共部分：上下文窗口取最小值，输入类型取交集（任何一个成员
+   * 不支持图片，就不对上层宣称支持），避免"宣称支持、实际打不过去"。
+   */
+  async listModels(route) {
+    const pool = this.plugin.pool(route)
+    if (pool === undefined) return []
+    const meta = await this.plugin.poolModelInfo(pool)
+    return [{
+      provider: route,
+      id: pool.model,
+      name: pool.model,
+      ...(Array.isArray(meta.inputModalities) ? { inputModalities: [...meta.inputModalities] } : {}),
+    }]
+  }
+
+  /**
+   * 解析模型元信息。请求里带的是池的对外模型号时，合成一份；带的是某个成员自己的
+   * 模型号时，照旧按那个号去匹配成员（兼容老配置和老会话）。
+   */
+  async resolveModel(route, model, signal) {
+    const pool = this.plugin.pool(route)
+    if (pool === undefined) return { provider: route, id: model, name: model }
+
+    if (model === pool.model) {
+      const meta = await this.plugin.poolModelInfo(pool, signal)
+      return { provider: route, id: pool.model, name: pool.model, ...meta }
+    }
+
+    const candidates = this.plugin.orderedMembers(pool, model)
+    for (const member of candidates) {
+      if (member.model !== model) continue
+      if (this.plugin.cooling(pool, member)) continue
+      const info = await this.tryResolve(route, member, model, signal)
+      if (info !== undefined) return info
+    }
+    for (const member of candidates) {
+      if (member.model !== model) continue
+      const info = await this.tryResolve(route, member, model, signal)
+      if (info !== undefined) return info
+    }
+    // 没有任何成员能回答：至少给一个合法身份，让能力校验按默认走，真正的
+    // 失败留到 stream 里报，那里的错误才有上下文。
+    return { provider: route, id: model, name: model }
+  }
+
+  async tryResolve(route, member, model, signal) {
+    const inner = this.plugin.innerFor(member.provider)
+    if (inner === undefined) return undefined
+    try {
+      const info = await inner.resolveModel(member.provider, model, signal)
+      return { ...info, provider: route, id: model }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 把"这条路由"钉进闭包里。DSH 调 prepareCall(provider, model) 之后只用返回的
+   * stream，所以这里必须自己记住 provider —— 否则多号池下同一个实例分不清是谁。
+   */
+  async prepareCall(route, model, signal) {
+    return {
+      model: await this.resolveModel(route, model, signal),
+      stream: options => this.streamFor(route, options),
+    }
+  }
+
+  /** 兼容直接调 adapter.stream 的路径：优先认 options.provider。 */
+  stream(options) {
+    const requested = typeof options?.provider === 'string' ? options.provider : undefined
+    const route = requested !== undefined && this.plugin.pool(requested) !== undefined
+      ? requested
+      : this.plugin.firstRoute()
+    if (route === undefined) {
+      return (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '还没有配置任何号池' } } }
+      })()
+    }
+    return this.streamFor(route, options)
+  }
+
+  /**
+   * 主流程：在一个池里按顺序试成员。一个 chunk 都没吐出就失败的当场换下一个；
+   * 已经吐出内容的失败原样透传（同时标记冷却，下一轮自动换）。
+   */
+  async * streamFor(route, options) {
+    const pool = this.plugin.pool(route)
+    if (pool === undefined) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: `号池 "${route}" 已经不存在了` } } }
+      return
+    }
+    const signal = options.signal
+    // 上层当场选了档位：只把支持这档的成员排进候选，避免"选了 high 结果被不支持
+    // 的成员用默认档答了"。整个池里没有任何成员支持这一档时**明确报错**，不静默
+    // 降级 —— 降级会让人以为 high 生效了，实际是别人的默认档在答。
+    const wantedEffort = typeof options.reasoningEffort === 'string' && options.reasoningEffort.length > 0
+      ? options.reasoningEffort
+      : undefined
+    let candidates = this.plugin.orderedMembers(pool, options.model)
+    if (wantedEffort !== undefined) {
+      // 只排除"明确不支持这档(unsupported)"的成员。未声明档位(undeclared)的保留 ——
+      // 它仍参与轮转，只是下面派发时不发档位字段、走服务商默认档；容量暂时读不到
+      // (capacity-unknown)的也保留容错。整池都明确不支持时才报错，不静默降级。
+      const usable = candidates.filter((member) => {
+        const relation = this.plugin.effortRelation(member, wantedEffort)
+        return relation !== 'unsupported'
+      })
+      if (usable.length === 0) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'UNSUPPORTED_REASONING_EFFORT',
+              message: `号池"${pool.route}"里没有任何成员支持思考档位 ${wantedEffort}`,
+            },
+          },
+        }
+        return
+      }
+      candidates = usable
+    }
+    const limit = Math.min(this.plugin.maxAttempts(pool), Math.max(1, candidates.length))
+    let attempted = 0
+    let lastFailure
+    let skippedCooling = 0
+
+    for (const member of candidates) {
+      if (attempted >= limit) break
+      if (signal?.aborted) break
+      if (this.plugin.cooling(pool, member)) {
+        skippedCooling += 1
+        continue
+      }
+      const inner = this.plugin.innerFor(member.provider)
+      if (inner === undefined) {
+        this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 的路由 ${member.provider} 当前没有适配器，跳过`)
+        continue
+      }
+      attempted += 1
+
+      const request = { ...options, provider: member.provider, model: member.model }
+      // 档位派发按四态：
+      // - 上层选了档、成员声明支持(supported)或容量暂未知(capacity-unknown)：发上层选的档；
+      // - 上层选了档、但成员没声明档位(undeclared)：不发档位字段，走服务商自己的默认档，
+      //   这正是修掉 open-design 被 high 反复打回的关键；
+      // - 上层没选档：退回成员自己配的默认档，也没配就不发。
+      let effort
+      if (wantedEffort !== undefined) {
+        const relation = this.plugin.effortRelation(member, wantedEffort)
+        effort = relation === 'undeclared' ? undefined : wantedEffort
+      } else {
+        effort = member.reasoningEffort
+      }
+      if (effort === undefined || effort === null || effort === '') delete request.reasoningEffort
+      else request.reasoningEffort = effort
+
+      // 只有"内容"块算已经输出；usage 之类元数据先压住，等这次尝试确认成功
+      // 再补发。否则上游先发一个 usage 再报额度错误时，会被误判成"已经给了
+      // 半截内容"，白白丢掉换成员的机会。
+      let emitted = false
+      const deferred = []
+      let failure
+
+      try {
+        const prepared = typeof inner.prepareCall === 'function'
+          ? await inner.prepareCall(member.provider, member.model, signal)
+          : undefined
+        const stream = prepared === undefined ? inner.stream(request) : prepared.stream(request)
+        for await (const chunk of stream) {
+          if (chunk?.type === 'finish') {
+            const reason = chunk.reason
+            if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+              failure = reason.failure ?? { message: '成员返回了空的失败原因', code: 'UNKNOWN' }
+              // 终止块先不转发：只要还没吐出过内容，就还有换成员的机会。
+              break
+            }
+            this.plugin.markHealthy(pool, member)
+            for (const item of deferred) yield item
+            yield chunk
+            return
+          }
+          if (CONTENT_CHUNKS.has(chunk?.type)) {
+            emitted = true
+            for (const item of deferred) yield item
+            deferred.length = 0
+            yield chunk
+          } else {
+            deferred.push(chunk)
+          }
+        }
+      } catch (error) {
+        failure = {
+          message: error instanceof Error ? error.message : String(error),
+          code: typeof error?.code === 'string' ? error.code : 'TRANSPORT',
+        }
+      }
+
+      if (failure === undefined) {
+        // 流结束了却没有 finish：按传输截断处理，和 dsh 自己的分类一致。
+        failure = { message: `成员 ${member.label} 的流在 finish 之前结束`, code: 'STREAM_CLOSED' }
+      }
+
+      if (signal?.aborted) {
+        yield { type: 'finish', reason: { kind: 'aborted', failure } }
+        return
+      }
+
+      const kind = classifyFailure(failure)
+      const cooldownMs = this.plugin.cool(pool, member, kind, failure)
+      this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 失败（${kind}/${failure.code}），冷却 ${Math.round(cooldownMs / 1000)}s：${failure.message}`)
+
+      if (emitted) {
+        // 已经把半截内容给了用户，不能重来；这次失败交给上层，下一轮换成员。
+        yield { type: 'finish', reason: { kind: 'error', failure } }
+        return
+      }
+      lastFailure = failure
+    }
+
+    const dead = pool.members.filter(member => member.enabled !== false && !this.plugin.available(member.provider))
+    const finalFailure = lastFailure ?? {
+      message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}，其余没有匹配 model "${options.model}" 的成员`,
+      code: 'QUOTA',
+    }
+    yield { type: 'finish', reason: { kind: 'error', failure: finalFailure } }
+  }
+}
+
+// ---------- 插件本体 ----------
+
+export function apply(ctx, rawConfig = {}) {
+  const config = resolveConfig(rawConfig)
+  const state = readState(config.statePath)
+
+  /** 路由 → 该池的注册句柄（registerAdapter 返回的可调用 disposer）。 */
+  const handles = new Map()
+  /** 因路由名被别的适配器占用而挂不上的池。 */
+  const blocked = new Map()
+  /** 上一次同步失败的原因，给状态工具和面板看。 */
+  let lastSyncError
+  /** 已注册路由的快照，避免每次同步都重排。 */
+  let registeredRoutes = []
+  /** 真正挂到 tools 服务上的工具名，给管理页当诊断用。 */
+  const registeredToolNames = []
+
+  // ---- 号池存储 ----
+
+  /** 状态文件里有号池就用它；否则用配置种一遍并落盘。 */
+  function seedPools() {
+    const stored = Object.entries(state.pools)
+      .map(([route, record]) => ({ route, record }))
+      .sort((a, b) => (a.record?.order ?? 0) - (b.record?.order ?? 0))
+    if (stored.length > 0 && !config.reseed) {
+      const pools = []
+      for (const { route, record } of stored) {
+        const pool = poolFromRecord({ ...record, route })
+        if (pool.members.length === 0) continue
+        pools.push(pool)
+      }
+      if (pools.length > 0) return pools
+    }
+    return config.pools.map(pool => ({
+      route: pool.route,
+      displayName: pool.displayName,
+      model: pool.model,
+      ...(pool.shell === undefined ? {} : { shell: pool.shell }),
+      shareCooldown: pool.shareCooldown,
+      members: pool.members.map(member => ({ ...member })),
+    }))
+  }
+
+  let pools = seedPools()
+
+  function persist() {
+    state.pools = {}
+    pools.forEach((pool, index) => { state.pools[pool.route] = poolRecord(pool, index) })
+    writeState(config.statePath, state)
+  }
+  persist()
+
+  function poolOf(route) {
+    return pools.find(pool => pool.route === route)
+  }
+
+  /**
+   * 界面上的"壳子"：同名的池归到一组显示。这只影响排版，不影响注册成几条 provider
+   * 路由 —— 每条池仍然是自己的路由。没显式写 shell 时按路由根推：克隆出来的
+   * pool-2 / pool-3 自动和 pool 落在一起。
+   */
+  function shellKeyOf(pool) {
+    const explicit = asString(pool.shell, undefined)
+    if (explicit !== undefined) return explicit
+    const root = String(pool.route).replace(/-\d+$/, '')
+    return root.length > 0 ? root : pool.route
+  }
+
+  /** 壳子标题用根池的名字；没有根池就用路由名。 */
+  function shellTitleOf(key) {
+    const root = pools.find(pool => pool.route === key)
+    if (root !== undefined) return root.displayName
+    const first = pools.find(pool => shellKeyOf(pool) === key)
+    return first === undefined ? key : first.displayName
+  }
+
+  /** 号池之间默认不共享冷却；keyGroup 里塞进池路由做命名空间。 */
+  function groupKeyOf(pool, member) {
+    const base = typeof member.keyGroup === 'string' && member.keyGroup.length > 0 ? member.keyGroup : member.label
+    return pool.shareCooldown === true ? `\u0001shared\u0000${base}` : `${pool.route}\u0000${base}`
+  }
+
+  function maxAttempts(pool) {
+    const own = asPositiveNumber(pool.maxAttemptsPerRequest, undefined)
+    return Math.max(1, Math.trunc(own ?? Math.min(config.maxAttemptsPerRequest, Math.max(1, pool.members.length))))
+  }
+
+  /**
+   * 按成员数组顺序排出候选。过滤：停用的、服务商已经被删掉的。
+   *
+   * model 是池的对外模型号时（常态），所有成员都是候选 —— 每个成员用自己的真实
+   * 模型 id 发请求，上层只认一个号。
+   *
+   * 请求里带的是某个成员自己的模型号时（老会话、老配置里存着的号），把认得它的
+   * 成员排在前面、其余成员跟在后面兜底：既尊重"点名"，又不会因为号对不上就把
+   * 半个池子搁在那儿不用。
+   */
+  function orderedMembers(pool, model) {
+    const all = pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))
+    const wanted = asString(model, undefined)
+    if (wanted === undefined || wanted === pool.model) return [...all]
+    const matching = all.filter(member => member.model === wanted)
+    if (matching.length === 0 || matching.length === all.length) return [...all]
+    const rest = all.filter(member => member.model !== wanted)
+    return [...matching, ...rest]
+  }
+
+  /**
+   * 容量信息缓存：provider|model → { at, value }。上游的上下文窗口、最大输出、
+   * 输入类型都是元数据。首选来源是服务商的模型目录（配置里就写着 contextWindow），
+   * 目录里没有才退回 resolveModel。读一次记十分钟，读不到就记成 unknown。
+   */
+  const capacityCache = new Map()
+  const modelMetaCache = new Map()
+  const CAPACITY_TTL_MS = 10 * 60 * 1000
+  const CAPACITY_TIMEOUT_MS = 1500
+
+  function withTimeout(promise, ms) {
+    return Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), ms)
+        if (typeof timer?.unref === 'function') timer.unref()
+      }),
+    ])
+  }
+
+  /** 一个服务商的模型目录（带缓存）。 */
+  async function modelMetaOf(provider) {
+    const hit = modelMetaCache.get(provider)
+    if (hit !== undefined && Date.now() - hit.at < CAPACITY_TTL_MS) return hit.map
+    const inner = plugin.innerFor(provider)
+    if (inner === undefined) return new Map()
+    const map = new Map()
+    try {
+      const list = await withTimeout(Promise.resolve(inner.listModels(provider)), CAPACITY_TIMEOUT_MS)
+      for (const item of Array.isArray(list) ? list : []) {
+        if (typeof item?.id === 'string' && item.id.length > 0) map.set(item.id, item)
+      }
+    } catch {
+      // 读不到就当没有目录，下面会退回 resolveModel。
+    }
+    modelMetaCache.set(provider, { at: Date.now(), map })
+    return map
+  }
+
+  /**
+   * 从一条模型元数据里挑出容量字段。适配器之间的形状不一样，这里把见过的几种都认：
+   * 目录里是扁平的 `contextWindow` / `maxTokens`，pi-ai 的 resolveModel 把窗口嵌在
+   * `context.contextWindow`，输出上限叫 `maxTokens` 或 `defaultMaxTokens`。
+   *
+   * 推理档位也在这里一起抠出来：dsh 的模型元信息是
+   * `reasoning: { efforts: [{ id, name }], defaultEffort? }`，池要把它原样宣告上去，
+   * 上层才会在会话设置里给出档位选择。
+   */
+  function capacityFromMeta(meta) {
+    const value = {}
+    const contextWindow = typeof meta?.contextWindow === 'number'
+      ? meta.contextWindow
+      : typeof meta?.context?.contextWindow === 'number' ? meta.context.contextWindow : undefined
+    if (contextWindow !== undefined && contextWindow > 0) value.contextWindow = contextWindow
+    const maxTokens = typeof meta?.maxTokens === 'number'
+      ? meta.maxTokens
+      : typeof meta?.defaultMaxTokens === 'number' ? meta.defaultMaxTokens : undefined
+    if (maxTokens !== undefined && maxTokens > 0) value.maxTokens = maxTokens
+    const inputs = Array.isArray(meta?.inputModalities)
+      ? meta.inputModalities
+      : Array.isArray(meta?.input) ? meta.input : undefined
+    if (inputs !== undefined) value.input = inputs
+
+    if (meta?.reasoning !== undefined) {
+      const reasoning = meta.reasoning
+      if (reasoning === false || reasoning === null) {
+        value.reasoning = { efforts: [] }
+      } else if (Array.isArray(reasoning.efforts)) {
+        const efforts = reasoning.efforts
+          .map(item => (typeof item === 'string' ? item : item?.id))
+          .filter(item => typeof item === 'string' && item.length > 0)
+        value.reasoning = {
+          efforts,
+          ...(typeof reasoning.defaultEffort === 'string' ? { defaultEffort: reasoning.defaultEffort } : {}),
+        }
+      }
+    }
+    return value
+  }
+
+  /** 尽力补齐成员的能力信息（上下文窗口 / 最大输出 / 输入类型）。 */
+  async function warmCapacity(pools) {
+    const providers = [...new Set(pools.flatMap(pool => pool.members.map(member => member.provider)))]
+    const metas = new Map()
+    await Promise.allSettled(providers.map(async (provider) => {
+      metas.set(provider, await modelMetaOf(provider))
+    }))
+
+    const jobs = []
+    for (const pool of pools) {
+      for (const member of pool.members) {
+        if (plugin.innerFor(member.provider) === undefined) continue
+        const key = `${member.provider}|${member.model}`
+        const hit = capacityCache.get(key)
+        if (hit !== undefined && Date.now() - hit.at < CAPACITY_TTL_MS) continue
+        // 目录给的是"这个服务商宣告了哪些模型"，通常只有输入类型；窗口、输出上限
+        // 和推理档位要在 resolveModel 里才有。两边都取，合起来。
+        const fromCatalog = capacityFromMeta(metas.get(member.provider)?.get(member.model))
+        const complete = fromCatalog.contextWindow !== undefined
+          && fromCatalog.maxTokens !== undefined
+          && fromCatalog.reasoning !== undefined
+        if (complete) {
+          capacityCache.set(key, { at: Date.now(), value: fromCatalog })
+          continue
+        }
+        const inner = plugin.innerFor(member.provider)
+        jobs.push((async () => {
+          let merged = { ...fromCatalog }
+          try {
+            const info = await withTimeout(Promise.resolve(inner.resolveModel(member.provider, member.model)), CAPACITY_TIMEOUT_MS)
+            merged = { ...capacityFromMeta(info), ...merged }
+          } catch {
+            // 读不到就保留目录里那一半。
+          }
+          const value = Object.keys(merged).length === 0 ? { unknown: true } : merged
+          capacityCache.set(key, { at: Date.now(), value })
+        })())
+      }
+    }
+    if (jobs.length > 0) await Promise.allSettled(jobs)
+  }
+
+  function capacityFor(member) {
+    const hit = capacityCache.get(`${member.provider}|${member.model}`)
+    return hit === undefined ? undefined : hit.value
+  }
+
+  /**
+   * 池对外能提供哪些思考档位 = 可用成员的**并集**。
+   *
+   * 为什么不是交集：池里常混着"支持档位"和"没声明档位"的服务商（比如 open-design
+   * 那条没声明、豆包声明了四档）。取交集会让整池一个档位都宣告不出来，用户根本选
+   * 不到。取并集才让人能选，选完由 streamFor 把请求只派给支持该档位的成员。
+   */
+  function aggregateReasoning(members) {
+    const found = new Set()
+    const defaults = []
+    for (const member of members) {
+      const capacity = capacityFor(member)
+      const efforts = Array.isArray(capacity?.reasoning?.efforts) ? capacity.reasoning.efforts : []
+      for (const id of efforts) found.add(id)
+      if (typeof capacity?.reasoning?.defaultEffort === 'string') defaults.push(capacity.reasoning.defaultEffort)
+    }
+    if (found.size === 0) return undefined
+    const ordered = EFFORT_ORDER.filter(id => found.has(id))
+    const extra = [...found].filter(id => !EFFORT_ORDER.includes(id))
+    const efforts = [...ordered, ...extra]
+    const defaultEffort = defaults.find(item => found.has(item))
+    return {
+      efforts: efforts.map(id => ({ id, name: id })),
+      ...(defaultEffort === undefined ? {} : { defaultEffort }),
+    }
+  }
+
+  // 手动探针（「检测」按钮）的运行态：key = 池路由\u0000成员标签。只活在内存里，
+  // 不落盘 —— 探针结论是一次性的"现在通不通"，重启后没有意义。
+  const probeState = new Map()
+  // 正在跑的探针，防止对同一个成员并发发两发。
+  const probeInflight = new Map()
+
+  const plugin = {
+    /** 从内部路由表里取某个成员 provider 的适配器实例。 */
+    innerFor(provider) {
+      try {
+        // dsh-llm 没有公开这条查询，但适配器实例挂在内部表上；注册顺序由
+        // llm/adapters-updated 事件保证，拿不到就等下一次拓扑变化再试。
+        return ctx.llm.registration?.(provider)?.adapter
+      } catch {
+        return undefined
+      }
+    },
+    /**
+     * 把成员适配器上的可选能力转发出去。dsh 调其中几个时**不走可选链**，池适配器
+     * 上缺一个方法就是 TypeError（压缩、用量统计会撞上）。按池的顺序取第一个实现
+     * 了该方法的成员的返回值；谁都没实现就返回 undefined，让平台退回默认行为。
+     */
+    delegateCapability(route, method, ...rest) {
+      const pool = plugin.pool(route)
+      if (pool === undefined) return undefined
+      for (const member of orderedMembers(pool, pool.model)) {
+        const inner = plugin.innerFor(member.provider)
+        const fn = inner === undefined ? undefined : inner[method]
+        if (typeof fn !== 'function') continue
+        try {
+          // 把 provider/model 换成成员的，其余参数原样带过去。
+          return fn.call(inner, member.provider, member.model, ...rest)
+        } catch {
+          // 某个成员的实现炸了不该连累整池，继续找下一个。
+        }
+      }
+      return undefined
+    },
+    log(level, message) {
+      const logger = ctx.logger
+      if (logger === undefined) return
+      const fn = typeof logger[level] === 'function' ? logger[level] : logger.info
+      fn.call(logger, `[llm-key-pool] ${message}`)
+    },
+    pool: poolOf,
+    pools: () => [...pools],
+    firstRoute: () => (pools.length === 0 ? undefined : pools[0].route),
+    /** 这个服务商现在还在不在（被删掉之后就是 false）。 */
+    available(provider) {
+      return plugin.innerFor(provider) !== undefined
+    },
+    orderedMembers,
+    maxAttempts,
+    warmCapacity,
+    capacityFor,
+    /**
+     * 成员与某个思考档位的关系，分四态（档位派发只认这个判据）：
+     * - 'supported'        容量读到了，且它声明的 efforts 里含这一档 → 发这一档。
+     * - 'unsupported'      容量读到了、它声明了档位，但不含这一档（比如只支持 low）
+     *                      → 上层选这档时不派给它，避免被上游拒收。
+     * - 'undeclared'       容量读到了（窗口/输出都在），但根本没声明 reasoning。
+     *                      典型是 open-design 中转那几条：号有额度、链路通，只是不认
+     *                      reasoningEffort 字段。选了档位也**保留它当候选、但不发档位
+     *                      字段**，走上游自己的默认档 —— 这就是"未声明不发档位"修法。
+     * - 'capacity-unknown' 容量还没读进来（缓存未命中/读失败）。沿用旧容错：不轻易把
+     *                      成员踢出，照常发档位，真被上游拒了还有失败冷却兜底。
+     * 旧实现把 undeclared 也当成放行（照发档位），于是 high 被发给不声明档位的中转，
+     * 上游回 UNSUPPORTED_REASONING_EFFORT、成员被 config 类冷却，放出来再被打回，死循环。
+     * 这里把 undeclared 单独拆出来，不再给它发档位。
+     */
+    effortRelation(member, effort) {
+      const capacity = capacityFor(member)
+      if (capacity === undefined || capacity.unknown === true) return 'capacity-unknown'
+      const efforts = capacity.reasoning?.efforts
+      if (!Array.isArray(efforts)) return 'undeclared'
+      return efforts.includes(effort) ? 'supported' : 'unsupported'
+    },
+    /**
+     * 宽松布尔：仅"明确不支持 unsupported"或"未声明 undeclared（发了会被拒）"算 false；
+     * 容量暂时读不到时仍放行，避免缓存没热就把成员误降级。需要区分"未声明但可走默认档"
+     * 的场合，直接用 effortRelation，不要只看这个布尔。
+     */
+    supportsEffort(member, effort) {
+      const relation = this.effortRelation(member, effort)
+      return relation === 'supported' || relation === 'capacity-unknown'
+    },
+    /**
+     * 池对外那一个模型号的元信息：上下文窗口取最小、输入类型取交集、推理档位取并集。
+     * 拿不准就不宣称 —— 上层以为能发图片/能选 high，结果打给一个不支持的成员，
+     * 那是必然失败。
+     *
+     * 关键形状：dsh 的 `LlmResolvedModelInfo` 把窗口嵌在 `context.contextWindow`，
+     * 请求里**没有**平铺的 `contextWindow` 字段。平铺报上去会被 `normalizeModelInfo`
+     * 静默丢掉，压缩器读到 `info.context === undefined` 就拒绝压缩（报
+     * "no context capacity ... configure contextWindow on that adapter model"），
+     * 上下文用量也算不出百分比。所以这里必须按 dsh 的嵌套形状报。
+     *
+     * 输出上限只在**每个成员都声明了**的时候报最小值。只有部分成员声明就报上去，
+     * dsh 会拿它当这一发的 `max_tokens` 发给随便哪个成员，遇到上限更小的成员必 400。
+     */
+    async poolModelInfo(pool, signal) {
+      const members = pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))
+      if (members.length === 0) return {}
+      await warmCapacity([pool])
+
+      const windows = []
+      const caps = []
+      const inputSets = []
+      let everyCapDeclared = true
+      for (const member of members) {
+        const capacity = capacityFor(member)
+        const known = capacity !== undefined && capacity.unknown !== true
+        if (known && typeof capacity.contextWindow === 'number' && capacity.contextWindow > 0) {
+          windows.push(capacity.contextWindow)
+        }
+        if (known && typeof capacity.maxTokens === 'number' && capacity.maxTokens > 0) {
+          caps.push(capacity.maxTokens)
+        } else {
+          everyCapDeclared = false
+        }
+        if (known && Array.isArray(capacity.input) && capacity.input.length > 0) inputSets.push(capacity.input)
+      }
+
+      const info = {}
+      if (windows.length > 0) {
+        const smallest = Math.min(...windows)
+        const cap = config.contextWindowCap
+        // 封顶只影响"什么时候开始压缩"，不影响真实可用量；取小更安全。
+        info.context = { contextWindow: typeof cap === 'number' && cap > 0 ? Math.min(smallest, cap) : smallest }
+      }
+      if (everyCapDeclared && caps.length === members.length) info.defaultMaxTokens = Math.min(...caps)
+      if (inputSets.length > 0) {
+        // 只用"每个成员都声明了"的交集；有成员没声明就不宣称输入类型。
+        const declared = inputSets.length === members.length ? inputSets : []
+        if (declared.length > 0) {
+          const shared = declared.reduce((acc, current) => acc.filter(item => current.includes(item)))
+          info.inputModalities = shared.length > 0 ? shared : ['text']
+        }
+      }
+
+      // 推理档位：每个成员都支持的档位才算池支持。
+      const reasoning = aggregateReasoning(members)
+      if (reasoning !== undefined) info.reasoning = reasoning
+      void signal
+      return info
+    },
+    cooling(pool, member) {
+      if (!config.skipCoolingMembers) return false
+      const entry = state.groups[groupKeyOf(pool, member)]
+      if (entry === undefined) return false
+      return typeof entry.blockedUntil === 'number' && entry.blockedUntil > Date.now()
+    },
+    /** 标记一次失败，返回实际冷却时长（毫秒）。 */
+    cool(pool, member, kind, failure) {
+      const group = groupKeyOf(pool, member)
+      const now = Date.now()
+      let ms = config.cooldown[kind] ?? config.cooldown.other
+      // 额度类失败优先信上游自己给的恢复时刻：中转站常在 402/429 里写 reset_at，
+      // 到点就放回来，比猜"5 小时/7 天"精确。只接受未来的时刻，且不超过该类
+      // 冷却的两倍封顶，避免一个离谱的值把成员钉死。
+      if (kind === 'weekly' || kind === 'window' || kind === 'quota' || kind === 'rateLimit' || kind === 'auth') {
+        const resetAt = resetAtFromMessage(failure?.message)
+        if (resetAt !== undefined && resetAt > now) {
+          ms = Math.min(resetAt - now + 60_000, Math.max(ms, config.cooldown[kind] ?? 0) * 2)
+        }
+      }
+      // 上游给了 Retry-After 就尊重它，同样不超两倍封顶。
+      const retryAfter = typeof failure?.providerRetryAfterMs === 'number' && failure.providerRetryAfterMs > 0
+        ? failure.providerRetryAfterMs
+        : undefined
+      if (retryAfter !== undefined) ms = Math.min(Math.max(ms, retryAfter), ms * 2)
+      const previous = state.groups[group] ?? {}
+      state.groups[group] = {
+        blockedUntil: now + ms,
+        kind,
+        code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
+        message: typeof failure?.message === 'string' ? failure.message.slice(0, 400) : '',
+        label: member.label,
+        pool: pool.route,
+        failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
+        okCount: typeof previous.okCount === 'number' ? previous.okCount : 0,
+        lastFailureAt: now,
+        ...(typeof previous.lastOkAt === 'number' ? { lastOkAt: previous.lastOkAt } : {}),
+      }
+      writeState(config.statePath, state)
+      return ms
+    },
+    /** 一次成功：清掉冷却，保留最后一次失败的痕迹便于排查。 */
+    markHealthy(pool, member) {
+      const group = groupKeyOf(pool, member)
+      const previous = state.groups[group] ?? {}
+      const wasBlocked = typeof previous.blockedUntil === 'number' && previous.blockedUntil > Date.now()
+      const entry = {
+        okCount: (typeof previous.okCount === 'number' ? previous.okCount : 0) + 1,
+        failCount: typeof previous.failCount === 'number' ? previous.failCount : 0,
+        lastOkAt: Date.now(),
+      }
+      for (const key of ['kind', 'code', 'message', 'lastFailureAt', 'label', 'pool']) {
+        if (previous[key] !== undefined) entry[key] = previous[key]
+      }
+      state.groups[group] = entry
+      if (wasBlocked) writeState(config.statePath, state)
+    },
+    /**
+     * 手动检测一个成员「现在到底通不通」。和正式请求走同一个内部适配器，但：
+     *  - 不读冷却表 —— 被冷却的成员也能被点醒；
+     *  - 不带思考档位 —— 避开「未声明档位却被派 high」这类和额度无关的失败；
+     *  - 只发一句最小请求，成功就清掉它的冷却（额度恢复了就立刻放回调度）。
+     * 结果只存在内存里，界面据此显示，不落盘。
+     */
+    async probeMember(pool, member, options = {}) {
+      const key = `${pool.route}\u0000${member.label}`
+      const now = Date.now()
+      const inflight = probeInflight.get(key)
+      if (inflight !== undefined) return inflight
+      const previous = probeState.get(key)
+      if (previous?.status === 'running') return previous
+      if (previous !== undefined && now - previous.at < PROBE_MIN_GAP_MS && options.force !== true) {
+        return previous
+      }
+
+      const running = { status: 'running', at: now }
+      probeState.set(key, running)
+      probeInflight.set(key, Promise.resolve().then(() => plugin.runProbe(pool, member, key, now)))
+      try {
+        return await probeInflight.get(key)
+      } finally {
+        probeInflight.delete(key)
+      }
+    },
+    async runProbe(pool, member, key, startedAt) {
+      const inner = plugin.innerFor(member.provider)
+      const finish = (result) => {
+        const record = { at: Date.now(), ...result }
+        probeState.set(key, record)
+        return record
+      }
+      if (inner === undefined) {
+        return finish({ status: 'error', code: 'NO_ADAPTER', message: '这个服务商当前没有适配器（可能已被删除）' })
+      }
+
+      // 探针请求：一句话、关掉档位、压到最低输出、带上超时。
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+      if (typeof timer?.unref === 'function') timer.unref()
+      const request = {
+        provider: member.provider,
+        model: member.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+        maxTokens: PROBE_MAX_TOKENS,
+        signal: controller.signal,
+      }
+      delete request.reasoningEffort
+
+      let text = ''
+      let reasoning = ''
+      let sawFinish = false
+      let failure
+      try {
+        const prepared = typeof inner.prepareCall === 'function'
+          ? await inner.prepareCall(member.provider, member.model, request.signal)
+          : undefined
+        const stream = prepared === undefined ? inner.stream(request) : prepared.stream(request)
+        for await (const chunk of stream) {
+          if (chunk?.type === 'finish') {
+            const reason = chunk.reason
+            if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+              failure = reason.failure ?? { code: 'UNKNOWN', message: '成员返回了空的失败原因' }
+            } else {
+              // 与正式请求同一判据：非 error/aborted 的 finish 就算这次调用成功。
+              sawFinish = true
+            }
+            break
+          }
+          // 思考模型会把 maxTokens 花在推理上、来不及吐正文，所以两种 delta 都收下。
+          if (typeof chunk?.text === 'string') {
+            if (chunk.type === 'text-delta') text += chunk.text
+            else if (chunk.type === 'reasoning-delta') reasoning += chunk.text
+          }
+        }
+      } catch (error) {
+        failure = {
+          message: error instanceof Error ? error.message : String(error),
+          code: typeof error?.code === 'string' ? error.code : 'TRANSPORT',
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+
+      const elapsedMs = Date.now() - startedAt
+      if (failure === undefined && sawFinish) {
+        // 正常结束就说明链路、鉴权、额度都通：清掉冷却，让它立刻回到轮转。
+        plugin.markHealthy(pool, member)
+        const sample = (text.length > 0 ? text : reasoning).slice(0, 24)
+        return finish({ status: 'ok', elapsedMs, ...(sample.length > 0 ? { sample } : {}) })
+      }
+      if (failure === undefined) {
+        // 流在 finish 之前就断了：按传输截断处理，不当成额度耗尽。
+        failure = { code: 'STREAM_CLOSED', message: `成员 ${member.label} 的流在 finish 之前结束` }
+      }
+      const kind = classifyFailure(failure)
+      // 检测失败也记账：用户正是想知道它恢复没有，没恢复就按类别刷新冷却，
+      // 避免一个已经失效的成员因为旧冷却到期又被排进正式请求。
+      const cooldownMs = plugin.cool(pool, member, kind, failure)
+      return finish({
+        status: 'fail',
+        kind,
+        code: typeof failure.code === 'string' ? failure.code : 'UNKNOWN',
+        message: typeof failure.message === 'string' ? failure.message.slice(0, 300) : String(failure),
+        cooldownMs,
+        elapsedMs,
+      })
+    },
+    /** 读一个成员最近一次探针结论；过期或没探过返回 undefined。 */
+    probeResult(pool, member) {
+      const record = probeState.get(`${pool.route}\u0000${member.label}`)
+      if (record === undefined) return undefined
+      if (record.status !== 'running' && Date.now() - record.at > PROBE_RESULT_TTL_MS) return undefined
+      return record
+    },
+    /** 一个池的成员快照。 */
+    snapshot(route) {
+      const pool = poolOf(route)
+      if (pool === undefined) return []
+      const now = Date.now()
+      return pool.members.map((member) => {
+        const group = groupKeyOf(pool, member)
+        const entry = state.groups[group] ?? {}
+        const until = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
+        const coolingNow = until > now
+        const available = plugin.available(member.provider)
+        const row = {
+          label: member.label,
+          provider: member.provider,
+          model: member.model,
+          enabled: member.enabled !== false,
+          keyGroup: member.keyGroup,
+          // available=false：这个服务商已经从 DSH 里删掉了，池子里还留着它。
+          available,
+          cooling: coolingNow,
+          ready: available && !coolingNow && member.enabled !== false,
+          failCount: typeof entry.failCount === 'number' ? entry.failCount : 0,
+          okCount: typeof entry.okCount === 'number' ? entry.okCount : 0,
+        }
+        if (coolingNow) {
+          row.coolingUntil = new Date(until).toISOString()
+          row.coolingSecondsLeft = Math.max(0, Math.ceil((until - now) / 1000))
+        }
+        if (typeof entry.kind === 'string') row.lastKind = entry.kind
+        if (typeof entry.code === 'string') row.lastCode = entry.code
+        if (typeof entry.message === 'string' && entry.message.length > 0) row.lastMessage = entry.message
+        if (typeof entry.lastOkAt === 'number') row.lastOkAt = new Date(entry.lastOkAt).toISOString()
+        if (typeof entry.lastFailureAt === 'number') row.lastFailureAt = new Date(entry.lastFailureAt).toISOString()
+        const capacity = capacityFor(member)
+        if (capacity !== undefined) row.capacity = capacity
+        // 成员自己配的默认档位（没有就跟随服务商默认），以及它支持哪些档位。
+        if (typeof member.reasoningEffort === 'string' && member.reasoningEffort.length > 0) {
+          row.reasoningEffort = member.reasoningEffort
+        }
+        if (Array.isArray(capacity?.reasoning?.efforts)) row.reasoningEfforts = capacity.reasoning.efforts
+        // 档位声明的三态，给界面解释"为什么这个号不接 high"：
+        // declared = 明确声明了档位；undeclared = 没声明、选了档位也不会把档位发给它
+        // （走上游默认）；unknown = 容量还没读到，暂时按老规矩放行。
+        row.effortMode = capacity === undefined || capacity.unknown === true
+          ? 'unknown'
+          : (Array.isArray(capacity.reasoning?.efforts) ? 'declared' : 'undeclared')
+        const probe = plugin.probeResult(pool, member)
+        if (probe !== undefined) row.probe = probe
+        return row
+      })
+    },
+    /** 所有池的快照（带池级汇总：几个真能用、几个服务商已被删、最近什么时候恢复）。 */
+    snapshotAll() {
+      const now = Date.now()
+      return pools.map((pool) => {
+        const members = plugin.snapshot(pool.route)
+        const dead = members.filter(member => member.available === false)
+        const cooling = members.filter(member => member.cooling && member.available !== false)
+        const ready = members.filter(member => member.ready)
+        const recoveries = cooling
+          .map(member => Date.parse(member.coolingUntil ?? ''))
+          .filter(value => Number.isFinite(value))
+        return {
+          route: pool.route,
+          displayName: pool.displayName,
+          // 池对外只有这一个模型号；成员的真实模型 id 在 members 里。
+          model: pool.model,
+          // 界面按 shell 归类显示；空串表示这个池自己一个壳子。
+          shell: shellKeyOf(pool),
+          shellTitle: shellTitleOf(shellKeyOf(pool)),
+          shareCooldown: pool.shareCooldown === true,
+          registered: registeredRoutes.includes(pool.route),
+          readyCount: ready.length,
+          coolingCount: cooling.length,
+          deadCount: dead.length,
+          nextRecoveryAt: recoveries.length === 0 ? null : new Date(Math.min(...recoveries)).toISOString(),
+          nextRecoverySeconds: recoveries.length === 0 ? null : Math.max(0, Math.ceil((Math.min(...recoveries) - now) / 1000)),
+          // 池对外能提供的推理档位（所有可用成员的交集）。undefined = 不支持档位。
+          reasoning: aggregateReasoning(
+            pool.members.filter(member => member.enabled !== false && plugin.available(member.provider)),
+          ),
+          members,
+        }
+      })
+    },
+    /** 手动清零冷却。labels 省略表示全清。 */
+    reset(route, labels) {
+      const wanted = Array.isArray(labels) ? labels.filter(item => typeof item === 'string' && item.length > 0) : []
+      const targets = (route === undefined ? pools : pools.filter(pool => pool.route === route))
+      const cleared = []
+      for (const pool of targets) {
+        for (const member of pool.members) {
+          const matched = wanted.length === 0
+            || wanted.includes(member.label)
+            || wanted.includes(member.provider)
+            || wanted.includes(member.keyGroup)
+            || wanted.includes(pool.route)
+          if (!matched) continue
+          const group = groupKeyOf(pool, member)
+          const entry = state.groups[group]
+          if (entry === undefined) continue
+          delete entry.blockedUntil
+          delete entry.kind
+          delete entry.code
+          delete entry.message
+          if (Object.keys(entry).length === 0) delete state.groups[group]
+          else state.groups[group] = entry
+          cleared.push(pool.route === route ? member.label : `${pool.route}/${member.label}`)
+        }
+      }
+      writeState(config.statePath, state)
+      return cleared
+    },
+  }
+
+  // ---- 注册 / 注销路由（一条路由一个句柄，增删即时生效） ----
+
+  /** 这个池现在能不能挂上去：至少一个成员真的拿到了适配器。 */
+  function poolReady(pool) {
+    return pool.members.length > 0 && pool.members.some(member => plugin.innerFor(member.provider) !== undefined)
+  }
+
+  function desiredRoutes() {
+    return pools.filter(pool => !blocked.has(pool.route) && poolReady(pool)).map(pool => pool.route)
+  }
+
+  let syncing = false
+  function syncRoutes() {
+    if (syncing) return
+    syncing = true
+    try {
+      const want = new Set(desiredRoutes())
+      for (const [route, handle] of [...handles]) {
+        if (want.has(route)) continue
+        try {
+          handle()
+        } catch (error) {
+          plugin.log('warn', `卸下路由 ${route} 时出错：${error?.message ?? error}`)
+        }
+        handles.delete(route)
+        plugin.log('info', `路由 "${route}" 已卸下（号池被删掉或没有可用成员）`)
+      }
+      for (const route of want) {
+        if (handles.has(route)) continue
+        try {
+          handles.set(route, ctx.llm.registerAdapter([route], adapter))
+          blocked.delete(route)
+          lastSyncError = undefined
+          const pool = poolOf(route)
+          plugin.log('info', `号池 "${pool.displayName}"（${route}）已挂上 ${pool.members.length} 个成员：${pool.members.map(m => m.label).join('、')}`)
+        } catch (error) {
+          if (error?.code === 'DUPLICATE_ADAPTER') {
+            blocked.set(route, '路由名已被别的适配器占用')
+          } else {
+            lastSyncError = `${route}: ${error?.message ?? error}`
+          }
+          plugin.log('warn', `注册路由 ${route} 失败：${error?.message ?? error}`)
+        }
+      }
+      registeredRoutes = [...handles.keys()]
+    } finally {
+      syncing = false
+    }
+  }
+
+  const adapter = new KeyPoolAdapter(plugin)
+  syncRoutes()
+  // 成员的适配器可能比本插件晚挂上（拓扑变化），事件来了再试一次。
+  ctx.on('llm/adapters-updated', syncRoutes)
+
+  // ---- 号池的增删改（面板和工具共用这一套） ----
+
+  function nextRouteId() {
+    const used = new Set(pools.map(pool => pool.route))
+    // 第一个池就叫 pool（和配置文件里的默认路由名一致），之后才是 pool-2、pool-3。
+    let index = pools.length === 0 ? 1 : pools.length + 1
+    let candidate = index === 1 ? DEFAULT_ROUTE : `${DEFAULT_ROUTE}-${index}`
+    while (used.has(candidate)) {
+      index += 1
+      candidate = `${DEFAULT_ROUTE}-${index}`
+    }
+    return candidate
+  }
+
+  function nextDisplayName(base) {
+    const used = new Set(pools.map(pool => pool.displayName))
+    if (!used.has(base)) return base
+    let index = 2
+    while (used.has(`${base} ${index}`)) index += 1
+    return `${base} ${index}`
+  }
+
+  const ops = {
+    create({ name, from, members, model } = {}) {
+      const source = from === undefined ? undefined : poolOf(from)
+      if (from !== undefined && source === undefined) throw new Error(`没有号池 "${from}"`)
+      const route = nextRouteId()
+      const displayName = nextDisplayName(asString(name, source === undefined ? '新号池' : `${source.displayName} 副本`))
+      let nextMembers
+      if (Array.isArray(members) && members.length > 0) {
+        nextMembers = resolvePool({ route, displayName, members }, 0, new Set()).members
+      } else if (source !== undefined) {
+        // 复制号池：成员、顺序、keyGroup 全部照抄一份，连 enable 状态一起。
+        nextMembers = source.members.map(member => ({ ...member }))
+      } else {
+        throw new Error('新建号池要么给 members，要么给 from（从哪个池复制）')
+      }
+      const pool = {
+        route,
+        displayName,
+        model: asString(model, source?.model ?? DEFAULT_PUBLIC_MODEL),
+        ...(source?.shell === undefined ? {} : { shell: source.shell }),
+        shareCooldown: source?.shareCooldown === true,
+        members: nextMembers,
+      }
+      pools.push(pool)
+      persist()
+      syncRoutes()
+      return { route, displayName, model: pool.model, members: nextMembers.length }
+    },
+    /** 改池对外的模型编号。改了以后，原来指向旧编号的会话要重新选一次。 */
+    setModel(route, model) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const clean = asString(model, undefined)
+      if (clean === undefined) throw new Error('对外的模型编号不能为空')
+      const previous = pool.model
+      pool.model = clean
+      persist()
+      // 模型列表变了，重新宣告一次，前端下拉里立刻是新号。
+      const handle = handles.get(route)
+      if (handle !== undefined && typeof handle.replace === 'function') {
+        try {
+          handle.replace([route])
+        } catch (error) {
+          plugin.log('warn', `更新对外模型号失败：${error?.message ?? error}`)
+        }
+      }
+      return { route, model: clean, previous }
+    },
+    rename(route, name) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const clean = asString(name, undefined)
+      if (clean === undefined) throw new Error('名字不能为空')
+      pool.displayName = clean
+      persist()
+      // 名字变了要重新宣告一次 providerInfo，不换路由也能更新显示名。
+      const handle = handles.get(route)
+      if (handle !== undefined && typeof handle.replace === 'function') {
+        try {
+          handle.replace([route])
+        } catch (error) {
+          plugin.log('warn', `更新显示名失败：${error?.message ?? error}`)
+        }
+      }
+      syncRoutes()
+      return { route, displayName: clean }
+    },
+    remove(route) {
+      if (pools.length <= 1) throw new Error('至少要留一个号池，不能全删')
+      const index = pools.findIndex(pool => pool.route === route)
+      if (index < 0) throw new Error(`没有号池 "${route}"`)
+      const [removed] = pools.splice(index, 1)
+      for (const key of Object.keys(state.groups)) {
+        if (key.startsWith(`${removed.route}\u0000`)) delete state.groups[key]
+      }
+      persist()
+      syncRoutes()
+      return { removed: removed.route, displayName: removed.displayName }
+    },
+    move(route, dir) {
+      const index = pools.findIndex(pool => pool.route === route)
+      if (index < 0) throw new Error(`没有号池 "${route}"`)
+      const target = index + (dir < 0 ? -1 : 1)
+      if (target < 0 || target >= pools.length) return { route, moved: false }
+      const [moved] = pools.splice(index, 1)
+      pools.splice(target, 0, moved)
+      persist()
+      return { route, moved: true }
+    },
+    setShare(route, share) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      pool.shareCooldown = share === true
+      persist()
+      return { route, shareCooldown: pool.shareCooldown }
+    },
+    /** 改这个池归属的壳子（纯显示分组，不影响路由）。空串 = 恢复按路由根自动归组。 */
+    setShell(route, shell) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const clean = asString(shell, '')
+      if (clean.length === 0) delete pool.shell
+      else pool.shell = clean
+      persist()
+      return { route, shell: shellKeyOf(pool), shellTitle: shellTitleOf(shellKeyOf(pool)) }
+    },
+    replaceMembers(route, members) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const resolved = resolvePool({ route, displayName: pool.displayName, members }, 0, new Set())
+      pool.members = resolved.members
+      persist()
+      syncRoutes()
+      return { route, members: pool.members.length }
+    },
+    addMember(route, member) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const resolved = resolvePool(
+        { route, displayName: pool.displayName, members: [...pool.members, member] },
+        0,
+        new Set(),
+      )
+      pool.members = resolved.members
+      persist()
+      syncRoutes()
+      return { route, members: pool.members.length, added: pool.members.at(-1).label }
+    },
+    removeMember(route, label) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const index = pool.members.findIndex(member => member.label === label)
+      if (index < 0) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      if (pool.members.length <= 1) throw new Error('每个号池至少要留一个成员')
+      pool.members.splice(index, 1)
+      persist()
+      syncRoutes()
+      return { route, members: pool.members.length }
+    },
+    moveMember(route, label, dir) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const index = pool.members.findIndex(member => member.label === label)
+      if (index < 0) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const target = index + (dir < 0 ? -1 : 1)
+      if (target < 0 || target >= pool.members.length) return { route, moved: false }
+      const [moved] = pool.members.splice(index, 1)
+      pool.members.splice(target, 0, moved)
+      persist()
+      return { route, moved: true }
+    },
+    toggleMember(route, label, enabled) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const member = pool.members.find(item => item.label === label)
+      if (member === undefined) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      member.enabled = enabled !== false
+      persist()
+      syncRoutes()
+      return { route, label, enabled: member.enabled }
+    },
+    /**
+     * 给某个成员设默认思考档位；传空串表示清掉（跟随服务商自己的默认）。
+     * 这个档位只在"上层没有当场选档位"时生效 —— 会话里选了就以会话为准。
+     */
+    setMemberReasoning(route, label, effort) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const member = pool.members.find(item => item.label === label)
+      if (member === undefined) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const clean = asString(effort, '')
+      if (clean.length === 0) {
+        delete member.reasoningEffort
+      } else {
+        // 这个成员认不认这个档位，当场拦下来 —— 别等到真发请求才在会话里报错。
+        const supported = capacityFor(member)?.reasoning?.efforts
+        if (Array.isArray(supported) && supported.length > 0 && !supported.includes(clean)) {
+          throw new Error(`成员 ${label} 不支持档位 "${clean}"，它支持：${supported.join('、')}`)
+        }
+        member.reasoningEffort = clean
+      }
+      persist()
+      return { route, label, reasoningEffort: member.reasoningEffort ?? null }
+    },
+    /** 把服务商已经被删掉的成员一次性清出去。 */
+    pruneDead(route) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const dead = pool.members.filter(member => !plugin.available(member.provider))
+      if (dead.length === 0) return { route, removed: [] }
+      if (dead.length >= pool.members.length) {
+        throw new Error(`号池 "${route}" 的成员全部指向已被删除的服务商，清完就空了；要么重新加成员，要么删掉这个号池`)
+      }
+      pool.members = pool.members.filter(member => plugin.available(member.provider))
+      persist()
+      syncRoutes()
+      return { route, removed: dead.map(member => member.label) }
+    },
+  }
+
+  // ---- 本地管理页：复制 / 改名 / 排序 / 增删成员 ----
+
+  if (config.panelEnabled) {
+    const server = createServer((req, res) => {
+      handlePanelRequest(req, res).catch((error) => {
+        sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+      })
+    })
+    server.on('error', (error) => {
+      plugin.log('warn', `管理页起不来（端口 ${config.panelPort}）：${error?.message ?? error}`)
+    })
+    try {
+      server.listen(config.panelPort, '127.0.0.1', () => {
+        plugin.log('info', `号池管理页：http://127.0.0.1:${config.panelPort}/`)
+      })
+    } catch (error) {
+      plugin.log('warn', `管理页监听失败：${error?.message ?? error}`)
+    }
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(function* disposePanel() {
+        yield () => {
+          try { server.close() } catch { /* 已经关掉了 */ }
+        }
+      })
+    }
+  }
+
+  const CORS_HEADERS = {
+    // DSH 自己的设置页（http://127.0.0.1:56204）要跨端口读这个管理接口，
+    // 所以放行本机页面。只在本机回环地址上监听，不对外。
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    'access-control-max-age': '600',
+  }
+
+  function sendJson(res, code, value) {
+    const body = `${JSON.stringify(value)}\n`
+    res.writeHead(code, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+      // 管理接口一条请求一条连接：keep-alive 复用会在 Windows 上偶发 ECONNRESET，
+      // 表现成"点按钮偶尔失败"。
+      connection: 'close',
+      'cache-control': 'no-store',
+      ...CORS_HEADERS,
+    })
+    res.end(body)
+  }
+
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = []
+      let size = 0
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size > 1_000_000) {
+          reject(new Error('请求体太大'))
+          req.destroy()
+          return
+        }
+        chunks.push(chunk)
+      })
+      req.on('end', () => {
+        if (chunks.length === 0) { resolve({}); return }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        } catch (error) {
+          reject(new Error(`请求体不是合法 JSON：${error.message}`))
+        }
+      })
+      req.on('error', reject)
+    })
+  }
+
+  async function candidates() {
+    const poolRoutes = new Set(pools.map(pool => pool.route))
+    let providers = []
+    try {
+      providers = ctx.llm.listProviders().map(info => ({ id: info.id, name: info.name }))
+    } catch {
+      providers = []
+    }
+    const list = []
+    for (const provider of providers) {
+      if (poolRoutes.has(provider.id)) continue
+      if (plugin.innerFor(provider.id) === undefined) continue
+      let models = []
+      try {
+        models = (await ctx.llm.listModels(provider.id)).map(model => ({
+          id: model.id,
+          ...capacityFromMeta(model),
+        }))
+      } catch {
+        models = []
+      }
+      // 一个模型都报不出来的路由加不进号池（加进去也用不了），直接不列。
+      if (models.length === 0) continue
+      list.push({ route: provider.id, name: provider.name ?? provider.id, models })
+    }
+    return list
+  }
+
+  async function handlePanelRequest(req, res) {
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${config.panelPort}`)
+    const path = url.pathname
+
+    if (req.method === 'OPTIONS') {
+      // 跨域预检：DSH 设置页里的号池区块发 JSON 前会先来这一下。
+      res.writeHead(204, { connection: 'close', ...CORS_HEADERS })
+      res.end()
+      return
+    }
+
+    if (req.method === 'GET' && path === '/favicon.ico') {
+      // 没有图标就明确说没有，别让页面控制台一直挂一个 405。
+      res.writeHead(204, { connection: 'close' })
+      res.end()
+      return
+    }
+
+    if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+      const html = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': Buffer.byteLength(html),
+        connection: 'close',
+        'cache-control': 'no-store',
+      })
+      res.end(html)
+      return
+    }
+
+    if (req.method === 'GET' && path === '/api/state') {
+      // 顺带把成员的能力信息（上下文窗口 / 最大输出 / 输入类型）补齐；读不到就
+      // 标 unknown，不阻塞页面。
+      await plugin.warmCapacity(pools)
+      // 顺带报出每条路由**实际**宣告了哪些模型号 —— 池应当只有一个。
+      const advertised = {}
+      for (const pool of pools) {
+        try {
+          advertised[pool.route] = (await adapter.listModels(pool.route)).map(model => model.id)
+        } catch {
+          advertised[pool.route] = []
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        panelPort: config.panelPort,
+        tools: [...registeredToolNames],
+        advertised,
+        registered: registeredRoutes,
+        blocked: [...blocked.entries()].map(([route, why]) => ({ route, why })),
+        syncError: lastSyncError ?? null,
+        pools: plugin.snapshotAll(),
+      })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/api/selfcheck') {
+      // 把 dsh **直接调到适配器上**的那几个方法各跑一遍。平台里这些调用没有可选链，
+      // 少了任何一个方法就是 TypeError —— 用户看到的是"切换模型时无法压缩对话"。
+      const report = {}
+      for (const pool of pools) {
+        const entry = {}
+        const registration = (() => {
+          try { return ctx.llm.registration?.(pool.route) } catch { return undefined }
+        })()
+        const target = registration?.adapter
+        entry.methods = ['imageRequestPricing', 'imageRequestTarget', 'providerInfo', 'providerRetryPolicy']
+          .map(name => `${name}=${typeof target?.[name]}`)
+          .join(' ')
+        try {
+          entry.imagePricing = ctx.llm.imageRequestPricing(pool.route, pool.model) ?? null
+        } catch (error) {
+          entry.imagePricingError = error instanceof Error ? error.message : String(error)
+        }
+        try {
+          entry.imageTarget = ctx.llm.imageRequestTarget(pool.route, pool.model, {
+            attachmentId: 'selfcheck', mediaType: 'image/png', bytes: 1024, width: 32, height: 32,
+          })
+        } catch (error) {
+          entry.imageTargetError = error instanceof Error ? error.message : String(error)
+        }
+        report[pool.route] = entry
+      }
+      sendJson(res, 200, { ok: true, report })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/api/candidates') {
+      sendJson(res, 200, { ok: true, providers: await candidates() })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/api/modelinfo') {
+      // 报的是"就绪给 dsh 的那一份元信息"本身：压缩器判容量、上下文用量算百分比，
+      // 读的都是它。排查"无法压缩上下文"先看这里有没有 context.contextWindow。
+      const wanted = url.searchParams.get('pool')
+      const target = wanted === null || wanted.length === 0 ? pools[0] : poolOf(wanted)
+      if (target === undefined) {
+        const why = pools.length === 0 && (wanted === null || wanted.length === 0)
+          ? '还没有任何号池'
+          : `没有这个号池：${String(wanted)}`
+        sendJson(res, 404, { ok: false, error: why })
+        return
+      }
+      let info
+      try {
+        info = await adapter.resolveModel(target.route, target.model)
+      } catch (error) {
+        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      const window = info?.context?.contextWindow
+      sendJson(res, 200, {
+        ok: true,
+        route: target.route,
+        model: target.model,
+        resolved: info,
+        // dsh 的 normalizeModelInfo 只认 context.contextWindow；平铺字段会被静默丢掉。
+        compaction: typeof window === 'number' && window > 0
+          ? { canCompact: true, contextWindow: window }
+          : { canCompact: false, why: 'dsh 读不到 context.contextWindow，会拒绝压缩上下文' },
+      })
+      return
+    }
+
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: '只支持 GET / POST' })
+      return
+    }
+
+    const body = await readJsonBody(req)
+    try {
+      switch (path) {
+        case '/api/pool/create':
+          sendJson(res, 200, { ok: true, result: ops.create({ name: body.name, from: body.from, members: body.members }) })
+          return
+        case '/api/pool/rename':
+          sendJson(res, 200, { ok: true, result: ops.rename(String(body.route ?? ''), body.name) })
+          return
+        case '/api/pool/delete':
+          sendJson(res, 200, { ok: true, result: ops.remove(String(body.route ?? '')) })
+          return
+        case '/api/pool/move':
+          sendJson(res, 200, { ok: true, result: ops.move(String(body.route ?? ''), Number(body.dir) < 0 ? -1 : 1) })
+          return
+        case '/api/pool/share':
+          sendJson(res, 200, { ok: true, result: ops.setShare(String(body.route ?? ''), body.shareCooldown === true) })
+          return
+        case '/api/pool/model':
+          sendJson(res, 200, { ok: true, result: ops.setModel(String(body.route ?? ''), body.model) })
+          return
+        case '/api/pool/shell':
+          sendJson(res, 200, { ok: true, result: ops.setShell(String(body.route ?? ''), body.shell) })
+          return
+        case '/api/member/add':
+          sendJson(res, 200, {
+            ok: true,
+            result: ops.addMember(String(body.route ?? ''), {
+              provider: String(body.provider ?? ''),
+              model: String(body.model ?? ''),
+              ...(typeof body.label === 'string' && body.label.length > 0 ? { label: body.label } : {}),
+              ...(typeof body.keyGroup === 'string' && body.keyGroup.length > 0 ? { keyGroup: body.keyGroup } : {}),
+            }),
+          })
+          return
+        case '/api/member/remove':
+          sendJson(res, 200, { ok: true, result: ops.removeMember(String(body.route ?? ''), String(body.label ?? '')) })
+          return
+        case '/api/member/move':
+          sendJson(res, 200, { ok: true, result: ops.moveMember(String(body.route ?? ''), String(body.label ?? ''), Number(body.dir) < 0 ? -1 : 1) })
+          return
+        case '/api/member/toggle':
+          sendJson(res, 200, { ok: true, result: ops.toggleMember(String(body.route ?? ''), String(body.label ?? ''), body.enabled !== false) })
+          return
+        case '/api/member/reasoning':
+          sendJson(res, 200, { ok: true, result: ops.setMemberReasoning(String(body.route ?? ''), String(body.label ?? ''), body.reasoningEffort) })
+          return
+        case '/api/member/probe': {
+          const route = String(body.route ?? '')
+          const label = String(body.label ?? '')
+          const targetPool = poolOf(route)
+          if (targetPool === undefined) throw new Error(`没有这个号池：${route}`)
+          const target = targetPool.members.find(member => member.label === label)
+          if (target === undefined) throw new Error(`池「${targetPool.displayName}」里没有成员：${label}`)
+          const result = await plugin.probeMember(targetPool, target, { force: body.force === true })
+          sendJson(res, 200, { ok: true, result })
+          return
+        }
+        case '/api/member/replace':
+          sendJson(res, 200, { ok: true, result: ops.replaceMembers(String(body.route ?? ''), body.members) })
+          return
+        case '/api/pool/prune':
+          sendJson(res, 200, { ok: true, result: ops.pruneDead(String(body.route ?? '')) })
+          return
+        case '/api/reset': {
+          const route = typeof body.route === 'string' && body.route.length > 0 ? body.route : undefined
+          const cleared = plugin.reset(route, body.labels)
+          sendJson(res, 200, { ok: true, result: { cleared } })
+          return
+        }
+        default:
+          sendJson(res, 404, { ok: false, error: `没有这个接口：${path}` })
+      }
+    } catch (error) {
+      plugin.log('warn', `管理页操作失败 ${path}：${error?.message ?? error}`)
+      sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
+    }
+  }
+
+  // ---- 给模型几个工具：查 / 清 / 建 / 改 ----
+
+  const jsonOutput = (properties, required = []) => ({
+    schema: { type: 'object', properties, required, additionalProperties: true },
+    render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  })
+
+  const toolsPatch = (toolCtx) => {
+    // 通过注入拿到的 ctx 上才有 tools；profile 里没装 dsh-tools 时这段安静跳过。
+    const tools = toolCtx.tools
+    if (tools === undefined || typeof tools.register !== 'function') return
+
+    const define = (definition) => {
+      tools.register(definition)
+      registeredToolNames.push(definition.name)
+    }
+
+    define({
+      name: 'llm_pool_list',
+      description: '列出所有号池：每个池的名字、路由、成员顺序、各自的可用量。用户问"我有几个号池""这个池里都有谁"时用它。',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: jsonOutput({
+        pools: { type: 'array', items: { type: 'object' } },
+        registered: { type: 'array', items: { type: 'string' } },
+        panel: { type: 'string' },
+      }),
+      async execute() {
+        await plugin.warmCapacity(pools)
+        return {
+          pools: plugin.snapshotAll().map(pool => ({
+            route: pool.route,
+            displayName: pool.displayName,
+            model: pool.model,
+            shell: pool.shell,
+            shellTitle: pool.shellTitle,
+            registered: pool.registered,
+            shareCooldown: pool.shareCooldown,
+            ready: pool.readyCount,
+            cooling: pool.coolingCount,
+            dead: pool.deadCount,
+            nextRecoverySeconds: pool.nextRecoverySeconds,
+            // 池能提供哪些思考档位；undefined 表示不宣告档位。
+            ...(pool.reasoning === undefined ? {} : { reasoning: pool.reasoning }),
+            members: pool.members.map((member, index) => ({
+              order: index + 1,
+              label: member.label,
+              provider: member.provider,
+              model: member.model,
+              enabled: member.enabled,
+              available: member.available,
+              ready: member.ready,
+              ...(member.cooling ? { coolingSecondsLeft: member.coolingSecondsLeft } : {}),
+              ...(member.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort }),
+              ...(member.reasoningEfforts === undefined ? {} : { reasoningEfforts: member.reasoningEfforts }),
+              ...(member.capacity === undefined ? {} : { capacity: member.capacity }),
+            })),
+          })),
+          registered: registeredRoutes,
+          panel: config.panelEnabled ? `http://127.0.0.1:${config.panelPort}/` : '',
+        }
+      },
+    })
+
+    define({
+      name: 'llm_pool_status',
+      description: '查看号池里每个成员的健康状态：是否在冷却、为什么冷却、还有多久恢复、成功与失败次数。省略 pool 时返回所有池。用户问"哪个 key 用完了""还要等多久"时用它。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pool: { type: 'string', description: '号池路由名或显示名；省略表示所有号池' },
+        },
+        additionalProperties: false,
+      },
+      output: jsonOutput({
+        pools: { type: 'array', items: { type: 'object' } },
+        members: { type: 'array', items: { type: 'object' } },
+      }),
+      async execute(args) {
+        const wanted = typeof args?.pool === 'string' && args.pool.length > 0 ? args.pool : undefined
+        await plugin.warmCapacity(wanted === undefined ? pools : pools.filter(pool => pool.route === wanted))
+        if (wanted === undefined) return { pools: plugin.snapshotAll() }
+        const pool = poolOf(wanted) ?? pools.find(item => item.displayName === wanted)
+        if (pool === undefined) throw new Error(`没有号池 "${wanted}"`)
+        return {
+          route: pool.route,
+          displayName: pool.displayName,
+          registered: registeredRoutes.includes(pool.route),
+          providers: (() => { try { return ctx.llm.listProviders().map(info => info.id) } catch { return [] } })(),
+          models: await (async () => { try { return (await ctx.llm.listModels(pool.route)).map(model => model.id) } catch { return [] } })(),
+          members: plugin.snapshot(pool.route),
+        }
+      },
+    })
+
+    define({
+      name: 'llm_pool_reset',
+      description: '立刻清除号池成员的冷却，让它们重新参与调度。用户说"这个 key 又能用了""别等了直接试"时用它；省略 pool 表示所有池一起清。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pool: { type: 'string', description: '号池路由名或显示名；省略表示所有号池' },
+          labels: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '成员标签、provider 名或密钥组名；省略表示这个池里全部清除',
+          },
+        },
+        additionalProperties: false,
+      },
+      output: jsonOutput({
+        cleared: { type: 'array', items: { type: 'string' } },
+        pools: { type: 'array', items: { type: 'object' } },
+      }),
+      async execute(args) {
+        const wanted = typeof args?.pool === 'string' && args.pool.length > 0 ? args.pool : undefined
+        const pool = wanted === undefined ? undefined : (poolOf(wanted) ?? pools.find(item => item.displayName === wanted))
+        if (wanted !== undefined && pool === undefined) throw new Error(`没有号池 "${wanted}"`)
+        const labels = Array.isArray(args?.labels) ? args.labels.filter(item => typeof item === 'string') : undefined
+        const cleared = plugin.reset(pool?.route, labels)
+        return { cleared, pools: plugin.snapshotAll() }
+      },
+    })
+
+    define({
+      name: 'llm_pool_create',
+      description: '新建一个号池。给 from 时直接复制那个池的全部成员和顺序（"复制这个壳子再改名"）；也可以给 members 自己列成员。新池和旧池的额度、冷却完全互不干扰。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '新号池的名字（显示在模型选择器里）' },
+          from: { type: 'string', description: '从哪个号池复制：路由名或显示名' },
+          members: {
+            type: 'array',
+            description: '不复制、直接指定成员时用：每项 { provider, model, label?, keyGroup? }',
+            items: { type: 'object' },
+          },
+        },
+        additionalProperties: false,
+      },
+      output: jsonOutput({ route: { type: 'string' }, displayName: { type: 'string' }, members: { type: 'number' } }, ['route']),
+      async execute(args) {
+        const from = typeof args?.from === 'string' && args.from.length > 0
+          ? (poolOf(args.from) ?? pools.find(item => item.displayName === args.from))?.route
+          : undefined
+        if (args?.from !== undefined && from === undefined) throw new Error(`没有号池 "${args.from}"`)
+        return ops.create({ name: args?.name, from, members: args?.members })
+      },
+    })
+
+    define({
+      name: 'llm_pool_edit',
+      description: '改一个号池：改名、改"冷却是否与其他池共享"、整表替换成员（含顺序）、或者删掉这个号池。改成员顺序就是改试的顺序：排在前面的先试。',
+      parameters: {
+        type: 'object',
+        properties: {
+          pool: { type: 'string', description: '要改的号池：路由名或显示名' },
+          name: { type: 'string', description: '新的名字' },
+          model: { type: 'string', description: '对外的模型编号（池只暴露这一个号；改它会让原来指向旧号的会话需要重新选一次）' },
+          shell: { type: 'string', description: '壳子名（纯界面分组，不影响路由）；空串表示恢复按路由自动归组' },
+          shareCooldown: { type: 'boolean', description: 'true = 这个池与同 keyGroup 的其他池共享冷却；默认 false，各记各的' },
+          members: {
+            type: 'array',
+            description: '整表替换成员，顺序即优先级：每项 { provider, model, label?, keyGroup?, enabled?, reasoningEffort? }',
+            items: { type: 'object' },
+          },
+          reasoningLabel: { type: 'string', description: '要改思考档位的成员标签（配合 reasoningEffort）' },
+          reasoningEffort: { type: 'string', description: '这个成员的默认思考档位（如 off/low/medium/high）；空串表示清掉，跟随服务商默认' },
+          delete: { type: 'boolean', description: 'true = 删掉这个号池（至少要留一个）' },
+          pruneDead: { type: 'boolean', description: 'true = 把指向"已经被删掉的服务商"的成员一次清出去' },
+        },
+        additionalProperties: false,
+      },
+      output: jsonOutput({ route: { type: 'string' }, result: { type: 'object' } }, ['route']),
+      async execute(args) {
+        const wanted = String(args?.pool ?? '')
+        const pool = poolOf(wanted) ?? pools.find(item => item.displayName === wanted)
+        if (pool === undefined) throw new Error(`没有号池 "${wanted}"`)
+        const changes = []
+        if (args?.delete === true) {
+          const removed = ops.remove(pool.route)
+          return { route: removed.removed, result: { deleted: true } }
+        }
+        if (args?.pruneDead === true) {
+          const pruned = ops.pruneDead(pool.route)
+          changes.push(`pruneDead:${pruned.removed.length}`)
+        }
+        if (typeof args?.name === 'string' && args.name.length > 0) {
+          ops.rename(pool.route, args.name)
+          changes.push('name')
+        }
+        if (typeof args?.model === 'string' && args.model.length > 0 && args.model !== pool.model) {
+          ops.setModel(pool.route, args.model)
+          changes.push('model')
+        }
+        if (typeof args?.shareCooldown === 'boolean') {
+          ops.setShare(pool.route, args.shareCooldown)
+          changes.push('shareCooldown')
+        }
+        if (typeof args?.shell === 'string') {
+          ops.setShell(pool.route, args.shell)
+          changes.push('shell')
+        }
+        if (typeof args?.reasoningLabel === 'string' && args.reasoningLabel.length > 0) {
+          ops.setMemberReasoning(pool.route, args.reasoningLabel, args.reasoningEffort)
+          changes.push('reasoningEffort')
+        }
+        if (Array.isArray(args?.members) && args.members.length > 0) {
+          ops.replaceMembers(pool.route, args.members)
+          changes.push('members')
+        }
+        return { route: pool.route, result: { changed: changes, displayName: pool.displayName, model: pool.model, members: pool.members.length } }
+      },
+    })
+  }
+
+  if (typeof ctx.inject === 'function') {
+    // ctx.inject 会把一个子上下文传给回调；工具必须注册在那上面，注册在
+    // 本插件的 ctx 上会拿到 undefined。
+    ctx.inject(['tools'], function registerPoolTools(toolCtx) {
+      toolsPatch(toolCtx)
+    })
+  } else {
+    toolsPatch(ctx)
+  }
+
+  // 返回内部句柄，供离线测试直接驱动探针等不经过 HTTP 的方法；线上不依赖它。
+  return plugin
+}

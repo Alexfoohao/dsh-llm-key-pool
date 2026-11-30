@@ -1,0 +1,1287 @@
+// 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
+// 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
+
+import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage } from './index.js'
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+let pass = 0
+let fail = 0
+const failures = []
+
+function check(name, condition, detail) {
+  if (condition) { pass += 1; return }
+  fail += 1
+  failures.push(`${name}${detail === undefined ? '' : ` — ${detail}`}`)
+}
+
+function eq(name, actual, expected) {
+  check(name, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+
+function threw(name, fn) {
+  try { fn() } catch { pass += 1; return }
+  fail += 1
+  failures.push(`${name} — expected a throw`)
+}
+
+// ---------- 1. 失败分类 ----------
+
+const cases = [
+  ['quota 码 + weekly 文案', { code: 'QUOTA', message: 'Weekly quota exceeded' }, 'weekly'],
+  ['zh 周额度', { code: 'HTTP_429', message: '本周额度已用完，请下周再试' }, 'weekly'],
+  ['ACCOUNT_QUOTA weekly', { code: 'ACCOUNT_QUOTA', message: 'you have reached your weekly limit' }, 'weekly'],
+  ['5 小时窗口', { code: 'QUOTA', message: '5-hour window limit reached' }, 'window'],
+  ['zh 5 小时', { code: 'HTTP_403', message: '5 小时窗口额度已用尽' }, 'window'],
+  ['zh 小时额度', { code: 'UNKNOWN', message: '每小时限额已达上限' }, 'window'],
+  ['泛额度不足', { code: 'QUOTA', message: 'insufficient_quota' }, 'quota'],
+  ['zh 余额不足', { code: 'HTTP_402', message: '账户余额不足' }, 'quota'],
+  ['402 无文案', { code: 'HTTP_402', message: 'payment required' }, 'quota'],
+  ['限流 429', { code: 'RATE_LIMIT', message: 'rate limited' }, 'rateLimit'],
+  ['zh 频繁', { code: 'HTTP_429', message: '请求过于频繁' }, 'rateLimit'],
+  ['鉴权 401', { code: 'AUTH', message: 'unauthorized' }, 'auth'],
+  ['zh 密钥无效', { code: 'UNKNOWN', message: '密钥无效，请检查' }, 'auth'],
+  ['模型名不存在', { code: 'UNKNOWN_MODEL', message: 'model not found' }, 'config'],
+  ['400 无文案', { code: 'HTTP_400', message: 'bad request' }, 'config'],
+  ['5xx', { code: 'SERVER', message: 'internal error' }, 'transient'],
+  ['超时', { code: 'TIMEOUT', message: 'timed out' }, 'transient'],
+  ['认不出', { code: 'WHATEVER', message: 'something odd happened' }, 'other'],
+  ['周额度优先于限流', { code: 'RATE_LIMIT', message: 'weekly limit reached' }, 'weekly'],
+]
+
+for (const [name, failure, expected] of cases) {
+  eq(`classify/${name}`, classifyFailure(failure), expected)
+}
+
+// ---------- 1b. 上游给的恢复时刻 ----------
+
+eq(
+  'resetAt/ISO reset_at',
+  resetAtFromMessage('{"details":{"reset_at":"2026-11-28T04:17:39Z"}}'),
+  Date.parse('2026-11-28T04:17:39Z'),
+)
+eq(
+  'resetAt/没有时区按 UTC',
+  resetAtFromMessage('quota resets at 2026-11-28T04:17:39'),
+  Date.parse('2026-11-28T04:17:39Z'),
+)
+eq('resetAt/读不出返回 undefined', resetAtFromMessage('rate limited, try later'), undefined)
+eq('resetAt/空串返回 undefined', resetAtFromMessage(''), undefined)
+
+// ---------- 2. 配置校验 ----------
+
+const cfg = resolveConfig({
+  route: 'pool',
+  members: [
+    { provider: 'a', model: 'm1' },
+    { provider: 'b', model: 'm1', label: 'b', keyGroup: 'shared' },
+  ],
+})
+eq('config/一个池', cfg.pools.length, 1)
+eq('config/池路由', cfg.pools[0].route, 'pool')
+eq('config/成员数', cfg.pools[0].members.length, 2)
+eq('config/keyGroup 默认等于 label', cfg.pools[0].members[0].keyGroup, 'a')
+eq('config/keyGroup 显式', cfg.pools[0].members[1].keyGroup, 'shared')
+eq('config/冷却共享默认关', cfg.pools[0].shareCooldown, false)
+eq('config/cooldown weekly 默认 7 天', cfg.cooldown.weekly, 7 * 24 * 3600 * 1000)
+eq('config/cooldown window 默认 5 小时', cfg.cooldown.window, 5 * 3600 * 1000)
+eq('config/管理页端口默认 4111', cfg.panelPort, 4111)
+
+const multi = resolveConfig({
+  route: 'pool',
+  displayName: '个人用',
+  members: [{ provider: 'a', model: 'm' }],
+  pools: [
+    { route: 'pool-2', displayName: '产品用', members: [{ provider: 'b', model: 'm' }] },
+  ],
+})
+eq('config/两个池', multi.pools.length, 2)
+eq('config/第二个池的名字', multi.pools[1].displayName, '产品用')
+eq('config/池顺序按配置', multi.pools.map(p => p.route).join(','), 'pool,pool-2')
+
+threw('config/空成员报错', () => resolveConfig({ members: [] }))
+threw('config/成员不能指向自己', () => resolveConfig({ route: 'pool', members: [{ provider: 'pool', model: 'm' }] }))
+threw('config/缺 model 报错', () => resolveConfig({ route: 'pool', members: [{ provider: 'a' }] }))
+threw('config/成员不能是另一个号池', () => resolveConfig({
+  route: 'pool',
+  members: [{ provider: 'pool-2', model: 'm' }],
+  pools: [{ route: 'pool-2', members: [{ provider: 'a', model: 'm' }] }],
+}))
+threw('config/路由名重复', () => resolveConfig({
+  route: 'pool',
+  members: [{ provider: 'a', model: 'm' }],
+  pools: [{ route: 'pool', members: [{ provider: 'b', model: 'm' }] }],
+}))
+threw('config/路由名不合法', () => resolvePool({ route: '号池', members: [{ provider: 'a', model: 'm' }] }, 0))
+// 一个池都没有是合法配置（新装用户就是这种），插件安静装起来，等用户去设置页建池。
+eq('config/没有池也能装起来', resolveConfig({}).pools.length, 0)
+
+const labelFix = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }, { provider: 'a', model: 'm' }] }, 0)
+eq('config/重名成员自动加后缀', labelFix.members[1].label, 'a#2')
+
+// ---------- 3. 号池行为 ----------
+
+/** 造一个假的成员适配器：按脚本返回 chunk 序列。 */
+function fakeInner(script) {
+  return {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: options => script(options),
+    }),
+    stream: options => script(options),
+  }
+}
+
+const okInner = (text) => fakeInner(async function* () {
+  yield { type: 'text-delta', index: 0, text }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+})
+const failInner = (code, message) => fakeInner(async function* () {
+  yield { type: 'finish', reason: { kind: 'error', failure: { code, message } } }
+})
+
+/** 把一次 stream 收成数组。 */
+async function collect(iterable) {
+  const out = []
+  for await (const chunk of iterable) out.push(chunk)
+  return out
+}
+
+const textOf = chunks => chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+
+const tmp = mkdtempSync(join(tmpdir(), 'llm-key-pool-test-'))
+
+/**
+ * 装一个最小 ctx 把插件跑起来。
+ * registerAdapter 按 DSH 的语义实现：一条路由一个句柄，句柄可调用（卸下）且带 replace。
+ */
+async function mountPlugin(config, inners, extra = {}) {
+  const statePath = config.statePath ?? join(tmp, `state-${Math.random().toString(36).slice(2)}.json`)
+  const registered = new Map()
+  const tools = []
+  const logs = []
+  const handlers = {}
+  const disposers = []
+
+  const adapters = { ...inners }
+  const models = extra.models ?? {}
+
+  const ctx = {
+    llm: {
+      registration(provider) {
+        const inner = adapters[provider]
+        if (inner === undefined) throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' })
+        return { adapter: inner }
+      },
+      registerAdapter(routes, adapter) {
+        for (const route of routes) {
+          if (registered.has(route)) {
+            throw Object.assign(new Error(`dup ${route}`), { code: 'DUPLICATE_ADAPTER' })
+          }
+        }
+        const owned = new Set(routes)
+        for (const route of routes) registered.set(route, { adapter })
+        const handle = () => { for (const route of owned) registered.delete(route); owned.clear() }
+        handle.replace = (next) => {
+          for (const route of owned) registered.delete(route)
+          owned.clear()
+          for (const route of next) { registered.set(route, { adapter }); owned.add(route) }
+        }
+        return handle
+      },
+      listProviders: () => [...registered.keys()].map(id => ({ id, name: id })),
+      listModels: async (route) => (models[route] ?? []).map(id => ({ id, name: id })),
+    },
+    logger: {
+      info: (m) => logs.push(`info ${m}`),
+      warn: (m) => logs.push(`warn ${m}`),
+      debug: (m) => logs.push(`debug ${m}`),
+    },
+    on(event, fn) { handlers[event] = fn; return () => { delete handlers[event] } },
+    effect(fn) {
+      const iterator = fn()
+      const step = iterator.next()
+      if (typeof step.value === 'function') disposers.push(step.value)
+      return () => {}
+    },
+    get(name) { return name === 'tools' ? { register: def => tools.push(def) } : undefined },
+    inject(_deps, cb) { cb(this) },
+    tools: { register: def => tools.push(def) },
+    adapters,
+  }
+
+  const mod = await import('./index.js')
+  const plugin = mod.apply(ctx, { panelEnabled: false, ...config, statePath })
+  return {
+    ctx, logs, tools, statePath, registered, handlers, adapters, models, plugin,
+    dispose: () => { for (const fn of disposers) fn() },
+  }
+}
+
+// 3a. 第一个成员当场失败（没吐 chunk）→ 无缝换到第二个
+{
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: failInner('QUOTA', '余额不足'), b: okInner('hello') },
+  )
+  eq('注册了一条池路由', registered.size, 1)
+  const adapter = registered.get('pool').adapter
+  const chunks = await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('换成员后拿到内容', textOf(chunks), 'hello')
+  eq('只有一次 finish', chunks.filter(c => c.type === 'finish').length, 1)
+  eq('finish 是成功', chunks.at(-1).reason.kind, 'stop')
+  dispose()
+}
+
+// 3b. 第一个成员已经吐了内容才失败 → 不切换，原样报错
+{
+  const { registered } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        yield { type: 'text-delta', index: 0, text: '半截' }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '窗口额度用尽' } } }
+      }),
+      b: okInner('不该出现'),
+    },
+  )
+  const chunks = await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('半截内容保留', textOf(chunks), '半截')
+  eq('没有拼上第二个成员', textOf(chunks).includes('不该出现'), false)
+  eq('finish 是错误', chunks.at(-1).reason.kind, 'error')
+}
+
+// 3c. 降级后下一次直接走第二个（不需要重启，也不报错）
+{
+  const { registered } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: failInner('QUOTA', '周额度已用完'), b: okInner('B') },
+  )
+  const adapter = registered.get('pool').adapter
+  eq('第一次拿到 B', textOf(await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))), 'B')
+  eq('第二次仍然拿到 B', textOf(await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))), 'B')
+}
+
+// 3d. 全部成员都失败 → 一次 finish error，错误里带得出原因
+{
+  const { registered } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: failInner('AUTH', '密钥无效'), b: failInner('QUOTA', '周额度耗尽') },
+  )
+  const chunks = await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('一次 finish', chunks.filter(c => c.type === 'finish').length, 1)
+  eq('finish 是错误', chunks.at(-1).reason.kind, 'error')
+  check('错误信息非空', typeof chunks.at(-1).reason.failure.message === 'string' && chunks.at(-1).reason.failure.message.length > 0)
+}
+
+// 3e. 冷却状态落盘（v2），重新装载后还记得
+{
+  const statePath = join(tmp, 'persist.json')
+  const config = { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }], statePath }
+  const inners = { a: failInner('QUOTA', '周额度已用完'), b: okInner('B') }
+  const first = await mountPlugin(config, inners)
+  await collect(first.registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+  eq('状态文件版本是 2', raw.version, 2)
+  check('状态文件写了号池定义', raw.pools?.pool?.members?.length === 2)
+  const groupKey = Object.keys(raw.groups)[0]
+  check('冷却按号池命名空间记账', groupKey === 'pool\u0000a', `key=${JSON.stringify(groupKey)}`)
+  eq('a 的分类是 weekly', raw.groups[groupKey].kind, 'weekly')
+
+  const second = await mountPlugin(config, inners)
+  eq('重新装载后仍然直接用 B', textOf(await collect(second.registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))), 'B')
+}
+
+// 3f. 关键：两个号池互不干扰 —— 同一个服务商在 1 号池被冷却，2 号池照常先用它
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      displayName: '个人用',
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [
+        { route: 'pool-2', displayName: '产品用', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+      ],
+    },
+    { a: failInner('QUOTA', '周额度已用完'), b: okInner('B') },
+  )
+  eq('挂上两条独立路由', [...registered.keys()].join(','), 'pool,pool-2')
+  eq('两条路由的显示名分开', registered.get('pool').adapter.providerInfo('pool').name, '个人用')
+  eq('第二条路由的显示名', registered.get('pool').adapter.providerInfo('pool-2').name, '产品用')
+
+  // 1 号池把 a 打到冷却
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+
+  const statusTool = tools.find(t => t.name === 'llm_pool_status')
+  const one = await statusTool.execute({ pool: 'pool' })
+  eq('1 号池里 a 在冷却', one.members[0].cooling, true)
+  const two = await statusTool.execute({ pool: 'pool-2' })
+  eq('2 号池里同一个 a 没被影响', two.members[0].cooling, false)
+
+  // 2 号池这次仍然先试 a（会失败一次），再落到 b
+  const chunks = await collect(registered.get('pool-2').adapter.stream({ provider: 'pool-2', model: 'm', messages: [] }))
+  eq('2 号池照样拿到 B', textOf(chunks), 'B')
+  eq('a 在 2 号池也记上了自己的一次失败', (await statusTool.execute({ pool: 'pool-2' })).members[0].cooling, true)
+  eq('1 号池的 a 仍然只是它自己那一次', (await statusTool.execute({ pool: 'pool' })).members[0].failCount, 1)
+}
+
+// 3g. shareCooldown：两边都开才共享，一侧开一侧不开仍然各记各的
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      shareCooldown: true,
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [
+        { route: 'pool-2', shareCooldown: true, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+      ],
+    },
+    { a: failInner('QUOTA', '周额度已用完'), b: okInner('B') },
+  )
+  const adapter = registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  eq('共享账：2 号池里同一个 a 也在冷却', (await status.execute({ pool: 'pool-2' })).members[0].cooling, true)
+
+  // 2 号池这次应当直接跳过 a，一次都不试它
+  const started = Date.now()
+  const chunks = await collect(adapter.stream({ provider: 'pool-2', model: 'm', messages: [] }))
+  eq('共享账：2 号池直接给 B', textOf(chunks), 'B')
+  check('共享账：没有多花一次失败的时间', Date.now() - started < 500)
+}
+
+// 3g2. 一侧开共享、一侧不开 → 不算共享（避免"假共享"）
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      shareCooldown: false,
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [{ route: 'pool-2', shareCooldown: true, members: [{ provider: 'a', model: 'm' }] }],
+    },
+    { a: failInner('QUOTA', '周额度已用完') },
+  )
+  const adapter = registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  eq('只开一侧时另一侧不受影响', (await status.execute({ pool: 'pool-2' })).members[0].cooling, false)
+}
+
+// 3h. 一条路由一个句柄：删池就把那条路由卸下来，不用重启
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [{ route: 'pool-2', members: [{ provider: 'b', model: 'm' }] }],
+    },
+    { a: okInner('A'), b: okInner('B') },
+  )
+  eq('先是两条路由', registered.size, 2)
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: 'pool-2', delete: true })
+  eq('删掉后只剩一条', [...registered.keys()].join(','), 'pool')
+}
+
+// 3i. 复制号池：成员和顺序照抄，得到一条新路由
+{
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', displayName: '个人用', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: okInner('A'), b: okInner('B') },
+  )
+  const create = tools.find(t => t.name === 'llm_pool_create')
+  const made = await create.execute({ name: '产品用', from: '个人用' })
+  eq('复制出了 2 个成员', made.members, 2)
+  eq('新路由挂上了', registered.has(made.route), true)
+  const list = tools.find(t => t.name === 'llm_pool_list')
+  const snapshot = await list.execute({})
+  eq('现在两个池', snapshot.pools.length, 2)
+  eq('副本名字正确', snapshot.pools[1].displayName, '产品用')
+  eq('副本成员顺序一致', snapshot.pools[1].members.map(m => m.label).join(','), 'a,b')
+  check('两个池路由不同', snapshot.pools[0].route !== snapshot.pools[1].route)
+}
+
+// 3j. 改名与成员排序都即时生效
+{
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', displayName: '老名字', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: okInner('A'), b: okInner('B') },
+  )
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: '老名字', name: '新名字' })
+  eq('改名后 providerInfo 跟着变', registered.get('pool').adapter.providerInfo('pool').name, '新名字')
+
+  await edit.execute({ pool: 'pool', members: [{ provider: 'b', model: 'm' }, { provider: 'a', model: 'm' }] })
+  const chunks = await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('顺序改了，先试 b', textOf(chunks), 'B')
+}
+
+// 3k. 冷却时长按上游给的 reset_at 走，而不是死用默认的 5 小时
+{
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', '{"details":{"reset_at":"2026-11-28T04:17:39Z"},"message":"余额不足"}') },
+  )
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const info = await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })
+  const member = info.members[0]
+  eq('按上游时刻冷却', member.cooling, true)
+  const hours = member.coolingSecondsLeft / 3600
+  check(`冷却时长跟上游时刻走（现在 ${hours.toFixed(1)} 小时，应小于 12）`, hours < 12, `hours=${hours}`)
+}
+
+// 3l. reset 能按池清，不会连累别的池
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [{ route: 'pool-2', members: [{ provider: 'a', model: 'm' }] }],
+    },
+    { a: failInner('QUOTA', '周额度已用完') },
+  )
+  const adapter = registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  await collect(adapter.stream({ provider: 'pool-2', model: 'm', messages: [] }))
+  const reset = tools.find(t => t.name === 'llm_pool_reset')
+  const cleared = await reset.execute({ pool: 'pool' })
+  eq('只清了 1 号池一个成员', cleared.cleared.length, 1)
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  eq('1 号池已放回', (await status.execute({ pool: 'pool' })).members[0].cooling, false)
+  eq('2 号池仍在冷却', (await status.execute({ pool: 'pool-2' })).members[0].cooling, true)
+}
+
+// 3m. 成员路由还没挂上时不注册，等拓扑事件再试
+{
+  const handlers = {}
+  const registered = new Map()
+  const mod = await import('./index.js')
+  const ctx = {
+    llm: {
+      registration() { throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' }) },
+      registerAdapter(routes, adapter) {
+        for (const route of routes) registered.set(route, { adapter })
+        return () => { for (const route of routes) registered.delete(route) }
+      },
+      listProviders: () => [...registered.keys()].map(id => ({ id, name: id })),
+      listModels: async () => [],
+    },
+    logger: { info() {}, warn() {}, debug() {} },
+    on(event, fn) { handlers[event] = fn; return () => {} },
+    get() { return undefined },
+    inject(_d, cb) { cb(this) },
+  }
+  mod.apply(ctx, { panelEnabled: false, route: 'pool', members: [{ provider: 'a', model: 'm' }], statePath: join(tmp, 'lazy.json') })
+  eq('没有成员时不注册', registered.size, 0)
+  check('订了 llm/adapters-updated', typeof handlers['llm/adapters-updated'] === 'function')
+  // 成员适配器后到：事件一来就该挂上
+  const inner = okInner('A')
+  let live = false
+  ctx.llm.registration = (provider) => {
+    if (provider !== 'a' || !live) throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' })
+    return { adapter: inner }
+  }
+  live = true
+  handlers['llm/adapters-updated']()
+  eq('拓扑事件后挂上了', registered.has('pool'), true)
+}
+
+// 3n. 最后一个号池不许删（删了模型选择器里就没这条线路了）
+{
+  const { tools } = await mountPlugin({ route: 'pool', members: [{ provider: 'a', model: 'm' }] }, { a: okInner('A') })
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  let blocked = false
+  try { await edit.execute({ pool: 'pool', delete: true }) } catch { blocked = true }
+  check('删最后一个池被拒', blocked)
+}
+
+// 3o. 管理页：页面能出来，接口能建池、能加成员
+{
+  const port = 4177
+  const { dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+    { a: okInner('A') },
+    { models: { a: ['m'] } },
+  )
+  // 给 http 一点启动时间
+  await new Promise(resolve => setTimeout(resolve, 300))
+  const base = `http://127.0.0.1:${port}`
+
+  const page = await fetch(`${base}/`)
+  const html = await page.text()
+  eq('页面 200', page.status, 200)
+  check('页面里有「新建号池」', html.includes('新建号池'))
+  check('页面里有「复制」', html.includes('复制'))
+
+  const stateRes = await fetch(`${base}/api/state`)
+  const stateJson = await stateRes.json()
+  eq('状态接口 ok', stateJson.ok, true)
+  eq('状态里一个池', stateJson.pools.length, 1)
+
+  const created = await fetch(`${base}/api/pool/create`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '第二个', from: 'pool' }),
+  })
+  const createdJson = await created.json()
+  eq('建池成功', createdJson.ok, true)
+  eq('副本成员数', createdJson.result.members, 1)
+
+  const candidates = await (await fetch(`${base}/api/candidates`)).json()
+  eq('候选服务商接口 ok', candidates.ok, true)
+  check('候选里不含号池自己', candidates.providers.every(p => p.route !== 'pool' && p.route !== createdJson.result.route))
+
+  const bad = await fetch(`${base}/api/pool/rename`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ route: 'nope', name: 'x' }),
+  })
+  eq('改不存在的池返回 400', bad.status, 400)
+
+  dispose()
+  await new Promise(resolve => setTimeout(resolve, 100))
+}
+
+// 3p. 服务商被删掉之后：成员标成「已删除」，轮转直接跳过它，能一键清出去
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [
+        { label: 'gone', provider: 'ghost', model: 'm' },
+        { label: 'alive', provider: 'a', model: 'm' },
+      ],
+    },
+    { a: okInner('A') },
+  )
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  const info = await status.execute({ pool: 'pool' })
+  eq('成员数不变', info.members.length, 2)
+  eq('被删的服务商标成不可用', info.members[0].available, false)
+  eq('还活着的那个仍可用', info.members[1].available, true)
+  eq('被删的不算 ready', info.members[0].ready, false)
+
+  const list = tools.find(t => t.name === 'llm_pool_list')
+  const summary = await list.execute({})
+  eq('池级汇总里死成员 1 个', summary.pools[0].dead, 1)
+  eq('池级汇总里可用 1 个', summary.pools[0].ready, 1)
+
+  // 轮转不能为它空转：第一次就该拿到 A
+  const chunks = await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('直接跳过被删的成员', textOf(chunks), 'A')
+
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: 'pool', pruneDead: true })
+  const after = await status.execute({ pool: 'pool' })
+  eq('清理后只剩 1 个成员', after.members.length, 1)
+  eq('留下来的是活的', after.members[0].provider, 'a')
+}
+
+// 3q. 成员全部指向被删服务商时，清理要被拒绝（不能把池清空）
+{
+  const { tools } = await mountPlugin(
+    { route: 'pool', members: [{ label: 'gone', provider: 'ghost', model: 'm' }] },
+    {},
+  )
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  let blocked = false
+  try { await edit.execute({ pool: 'pool', pruneDead: true }) } catch { blocked = true }
+  check('清空会被拒绝', blocked)
+}
+
+// 3r. 容量信息：目录给输入类型、resolveModel 给上下文窗口，两者要合起来
+{
+  const inner = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [{ id: 'm', name: 'm', inputModalities: ['text', 'image'] }],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, inputModalities: ['text', 'image'],
+      context: { contextWindow: 200000 }, defaultMaxTokens: 8192,
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => okInner('A')(),
+    }),
+  }
+  const { tools } = await mountPlugin({ route: 'pool', members: [{ provider: 'a', model: 'm' }] }, { a: inner })
+  const info = await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })
+  const capacity = info.members[0].capacity
+  eq('上下文窗口读到了', capacity.contextWindow, 200000)
+  eq('输出上限读到了', capacity.maxTokens, 8192)
+  eq('输入类型读到了', (capacity.input || []).join(','), 'text,image')
+}
+
+// 3r2. 池对外的模型元信息必须按 dsh 的形状报（窗口嵌在 context 里）
+//      平铺 contextWindow 会被 dsh 的 normalizeModelInfo 静默丢掉，压缩器就认为这条
+//      路由没有容量、拒绝压缩。
+{
+  const innerWithCapacity = (window, cap) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, inputModalities: ['text'],
+      ...(window === undefined ? {} : { context: { contextWindow: window } }),
+      ...(cap === undefined ? {} : { defaultMaxTokens: cap }),
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => okInner('A'),
+    }),
+    stream: () => okInner('A'),
+  })
+
+  const both = await mountPlugin(
+    { route: 'pool', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: innerWithCapacity(1000000, 8192), b: innerWithCapacity(200000, 16384) },
+  )
+  const adapter = both.registered.get('pool').adapter
+  const info = await adapter.resolveModel('pool', 'DeepseekOGM')
+  eq('对外号身份对得上 dsh 的校验', `${info.provider}|${info.id}`, 'pool|DeepseekOGM')
+  eq('窗口嵌在 context 里', info.context?.contextWindow, 200000)
+  eq('没有平铺的 contextWindow（dsh 会丢掉它）', info.contextWindow, undefined)
+  eq('每个成员都声明输出上限时报最小值', info.defaultMaxTokens, 8192)
+  check(
+    'dsh 的 context 校验能过（正整数）',
+    Number.isInteger(info.context?.contextWindow) && info.context.contextWindow > 0,
+  )
+
+  // 只有部分成员声明输出上限：报了就会被当成这一发的 max_tokens 发给别的成员，必 400
+  const partial = await mountPlugin(
+    { route: 'pool', model: 'X', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: innerWithCapacity(1000000, 8192), b: innerWithCapacity(500000) },
+  )
+  const info2 = await partial.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('部分成员没声明就不报输出上限', info2.defaultMaxTokens, undefined)
+  eq('窗口照样取最小', info2.context?.contextWindow, 500000)
+
+  // 一个成员的容量都读不到：不编造窗口（编大了会撑爆真成员），但也不能崩
+  const unknown = await mountPlugin(
+    { route: 'pool', model: 'Y', members: [{ provider: 'a', model: 'm' }] },
+    { a: innerWithCapacity(undefined) },
+  )
+  const info3 = await unknown.registered.get('pool').adapter.resolveModel('pool', 'Y')
+  eq('读不到容量就不宣称窗口', info3.context, undefined)
+  eq('读不到容量也不崩，身份照旧', `${info3.provider}|${info3.id}`, 'pool|Y')
+}
+
+// 3s. 池对外只暴露一个模型号：请求带这个号时，模型 id 不同的成员也会被用上
+{
+  const { registered, tools } = await mountPlugin(
+    {
+      route: 'pool',
+      model: 'auto-flash',
+      members: [
+        { label: 'a', provider: 'a', model: 'm1' },
+        { label: 'b', provider: 'b', model: 'm2' },
+      ],
+    },
+    { a: failInner('QUOTA', '周额度已用完'), b: okInner('B 来了') },
+  )
+  const adapter = registered.get('pool').adapter
+
+  const advertised = await adapter.listModels('pool')
+  eq('只宣告一个模型号', advertised.length, 1)
+  eq('宣告的就是池的对外号', advertised[0].id, 'auto-flash')
+
+  const chunks = await collect(adapter.stream({ provider: 'pool', model: 'auto-flash', messages: [] }))
+  eq('模型号不同的成员也被用上了', textOf(chunks), 'B 来了')
+
+  const info = await adapter.resolveModel('pool', 'auto-flash')
+  eq('元信息也按对外号报', info.id, 'auto-flash')
+
+  // 老路径：直接点名某个成员的真实模型号 —— 点名的先试，其余成员兜底
+  const direct = await collect(adapter.stream({ provider: 'pool', model: 'm1', messages: [] }))
+  eq('点名成员模型号时，点名的先试、其余兜底', textOf(direct), 'B 来了')
+
+  const list = tools.find(t => t.name === 'llm_pool_list')
+  eq('状态里能看到对外模型号', (await list.execute({})).pools[0].model, 'auto-flash')
+}
+
+// 3t. 改对外模型号即时生效
+{
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', model: 'old-id', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  const changed = await edit.execute({ pool: 'pool', model: 'new-id' })
+  eq('改号成功', changed.result.model, 'new-id')
+  const advertised = await registered.get('pool').adapter.listModels('pool')
+  eq('宣告的号跟着变', advertised[0].id, 'new-id')
+}
+
+// 3u. 界面壳子：克隆出来的池自动和根池归到一组，也能手动拆开（纯显示，不动路由）
+{
+  const { tools } = await mountPlugin(
+    {
+      route: 'pool',
+      displayName: 'Deepseek号池',
+      members: [{ provider: 'a', model: 'm' }],
+      pools: [{ route: 'pool-2', displayName: '备用池', members: [{ provider: 'b', model: 'm' }] }],
+    },
+    { a: okInner('A'), b: okInner('B') },
+  )
+  const list = tools.find(t => t.name === 'llm_pool_list')
+  const snapshot = await list.execute({})
+  eq('pool 归到 pool 壳子', snapshot.pools[0].shell, 'pool')
+  eq('pool-2 也归到 pool 壳子', snapshot.pools[1].shell, 'pool')
+  eq('壳子标题用根池的名字', snapshot.pools[1].shellTitle, 'Deepseek号池')
+
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: 'pool-2', shell: 'another' })
+  const split = await list.execute({})
+  eq('手动拆开后单独一组', split.pools[1].shell, 'another')
+
+  await edit.execute({ pool: 'pool-2', shell: '' })
+  const back = await list.execute({})
+  eq('清空后回到自动归组', back.pools[1].shell, 'pool')
+}
+
+// 3u. 思考档位：池对外只宣告"每个成员都支持"的那些档位
+{
+  const innerWith = (efforts, defaultEffort) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, inputModalities: ['text', 'image'],
+      context: { contextWindow: 100000 },
+      reasoning: { efforts: efforts.map(id => ({ id, name: id })), ...(defaultEffort === undefined ? {} : { defaultEffort }) },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => okInner('A')(),
+    }),
+    stream: () => okInner('A')(),
+  })
+
+  const { tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: innerWith(['low', 'medium', 'high'], 'medium'), b: innerWith(['medium', 'high']) },
+  )
+  const list = tools.find(t => t.name === 'llm_pool_list')
+  const res = await list.execute({})
+  eq('池档位取并集', res.pools[0].reasoning.efforts.map(item => item.id).join(','), 'low,medium,high')
+  eq('默认档位取第一个有默认的', res.pools[0].reasoning.defaultEffort, 'medium')
+
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  const info = await status.execute({ pool: 'pool' })
+  eq('成员行报出自己支持的档位', info.members[0].reasoningEfforts.join(','), 'low,medium,high')
+}
+
+// 3v. 混着"没声明档位"的服务商时，池仍然宣告能用的那些（并集），不是干脆不宣告
+{
+  const withReasoning = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }] },
+    }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
+    stream: () => okInner('A')(),
+  }
+  const noReasoning = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, reasoning: false }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
+    stream: () => okInner('A')(),
+  }
+  const { tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: withReasoning, b: noReasoning },
+  )
+  const res = await tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('混合池仍宣告支持的那档', res.pools[0].reasoning.efforts.map(item => item.id).join(','), 'low')
+}
+
+// 3w. 档位真的传到成员请求上：上层选的优先，没选就用成员自己配的
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'A' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const recorder = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+    }),
+    stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+  }
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm', reasoningEffort: 'low' }] },
+    { a: recorder },
+  )
+  const adapter = registered.get('pool').adapter
+
+  await collect(adapter.stream({ provider: 'pool', model: 'deepseek-v4.1-flash', messages: [] }))
+  eq('没选时用成员自己配的档位', sink.at(-1), 'low')
+
+  await collect(adapter.stream({ provider: 'pool', model: 'deepseek-v4.1-flash', messages: [], reasoningEffort: 'high' }))
+  eq('上层选的档位优先', sink.at(-1), 'high')
+
+  // 清掉成员默认档位后，上层不选就不发档位
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: 'pool', reasoningLabel: 'a', reasoningEffort: '' })
+  await collect(adapter.stream({ provider: 'pool', model: 'deepseek-v4.1-flash', messages: [] }))
+  eq('都没配就不发档位', sink.at(-1), undefined)
+}
+
+// 3x. 设一个成员不支持的档位，当场被拒
+{
+  const onlyLow = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }] } }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
+    stream: () => okInner('A')(),
+  }
+  const { tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: onlyLow },
+  )
+  await tools.find(t => t.name === 'llm_pool_list').execute({}) // 先把容量/档位读进缓存
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  let blocked = false
+  try { await edit.execute({ pool: 'pool', reasoningLabel: 'a', reasoningEffort: 'high' }) } catch { blocked = true }
+  check('不支持的档位被拒', blocked)
+  const ok = await edit.execute({ pool: 'pool', reasoningLabel: 'a', reasoningEffort: 'low' })
+  eq('支持的档位写进去了', ok.result.changed.includes('reasoningEffort'), true)
+}
+
+// 3y. 选了档位就只派给支持这档的成员，不让不支持的人用默认档顶替
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'X' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const recorderFor = (efforts, name) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model,
+      reasoning: { efforts: efforts.map(id => ({ id, name: id })) },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push([name, options.reasoningEffort]); return okStream() },
+    }),
+    stream: (options) => { sink.push([name, options.reasoningEffort]); return okStream() },
+  })
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: recorderFor(['low'], 'a'), b: recorderFor(['high'], 'b') },
+  )
+  await tools.find(t => t.name === 'llm_pool_list').execute({}) // 先把档位读进缓存
+  const adapter = registered.get('pool').adapter
+
+  await collect(adapter.stream({ provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'high' }))
+  eq('选 high 只派给支持 high 的成员', JSON.stringify(sink), '[["b","high"]]')
+
+  sink.length = 0
+  await collect(adapter.stream({ provider: 'pool', model: 'auto', messages: [] }))
+  eq('不选档位时仍按顺序先试 a', JSON.stringify(sink), '[["a",null]]')
+}
+
+// 3v. 选了池里没人支持的档位：明确报错，不静默降级（降级会让人以为档位生效了）
+{
+  const innerWithEfforts = (efforts) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model,
+      reasoning: { efforts: efforts.map(id => ({ id, name: id })) },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => okInner('不该被调用'),
+    }),
+    stream: () => okInner('不该被调用'),
+  })
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: innerWithEfforts(['low']), b: innerWithEfforts(['high']) },
+  )
+  await tools.find(t => t.name === 'llm_pool_list').execute({}) // 读进档位缓存
+  const chunks = await collect(registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'max',
+  }))
+  const finish = chunks.find(c => c.type === 'finish')
+  eq('没人支持时给出明确错误码', finish?.reason?.failure?.code, 'UNSUPPORTED_REASONING_EFFORT')
+  eq('没有把请求硬发给不支持的成员', textOf(chunks), '')
+}
+
+// 3z. 未声明档位(undeclared)的成员：选了 high 仍参与轮转，但请求不带档位、走服务商默认，且不被冷却
+// 复刻 open-design 中转：读得到上下文窗口、却完全没有 reasoning 字段（旧实现会照发 high 被打回死循环）
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'A' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const undeclaredInner = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 128000 } }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+    }),
+    stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+  }
+  const mounted = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }] },
+    { a: undeclaredInner },
+  )
+  await mounted.tools.find(t => t.name === 'llm_pool_list').execute({}) // 把容量读进缓存
+  const member = mounted.plugin.pool('pool').members[0]
+  eq('未声明档位判成 undeclared', mounted.plugin.effortRelation(member, 'high'), 'undeclared')
+  eq('undeclared 对该档的宽松布尔为 false', mounted.plugin.supportsEffort(member, 'high'), false)
+
+  const chunks = await collect(mounted.registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'high',
+  }))
+  eq('undeclared 选 high 时不发档位字段', sink.at(-1), undefined)
+  eq('undeclared 照常出文', textOf(chunks), 'A')
+  eq('没被上游档位错误冷却', mounted.plugin.snapshot('pool')[0].cooling, false)
+  mounted.dispose()
+}
+
+// 3z2. 混合池：undeclared 在第一顺位、后面才是声明支持 high 的成员 —— 选 high 时前者先用默认档接住，不被跳过
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'X' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const undeclared = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 128000 } }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push(['a', options.reasoningEffort]); return okStream() },
+    }),
+    stream: (options) => { sink.push(['a', options.reasoningEffort]); return okStream() },
+  }
+  const supportsHigh = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push(['b', options.reasoningEffort]); return okStream() },
+    }),
+    stream: (options) => { sink.push(['b', options.reasoningEffort]); return okStream() },
+  }
+  const mounted = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: undeclared, b: supportsHigh },
+  )
+  await mounted.tools.find(t => t.name === 'llm_pool_list').execute({})
+  await collect(mounted.registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'high',
+  }))
+  eq('选 high 时第一顺位 undeclared 用默认档接住、没被跳过', JSON.stringify(sink), '[["a",null]]')
+  mounted.dispose()
+}
+
+// 3z3. 容量暂时读不到(capacity-unknown)：沿用旧容错，选 high 照常把 high 发出去
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'A' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  // 默认 fakeInner 的 resolveModel 不回任何容量字段 → 缓存落成 unknown
+  const counting = fakeInner(async function* (options) {
+    sink.push(options.reasoningEffort)
+    yield { type: 'text-delta', index: 0, text: 'A' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const mounted = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }] },
+    { a: counting },
+  )
+  await mounted.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const member = mounted.plugin.pool('pool').members[0]
+  eq('读不到容量判成 capacity-unknown', mounted.plugin.effortRelation(member, 'high'), 'capacity-unknown')
+  eq('capacity-unknown 宽松布尔放行', mounted.plugin.supportsEffort(member, 'high'), true)
+  await collect(mounted.registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'high',
+  }))
+  eq('capacity-unknown 仍把 high 发出去', sink.at(-1), 'high')
+  mounted.dispose()
+}
+
+// 3z4. undeclared 成员自己配了默认档 low：上层不选档时发 low；上层显式选 high 时不发任何档、走服务商默认
+{
+  const sink = []
+  const okStream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: 'A' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const undeclaredInner = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 128000 } }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+    }),
+    stream: (options) => { sink.push(options.reasoningEffort); return okStream() },
+  }
+  const mounted = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm', reasoningEffort: 'low' }] },
+    { a: undeclaredInner },
+  )
+  await mounted.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const adapter = mounted.registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'auto', messages: [] }))
+  eq('上层不选档时发成员自己配的 low', sink.at(-1), 'low')
+  await collect(adapter.stream({ provider: 'pool', model: 'auto', messages: [], reasoningEffort: 'high' }))
+  eq('上层选 high 时 undeclared 不发档、走服务商默认', sink.at(-1), undefined)
+  mounted.dispose()
+}
+
+// 3w. 上下文窗口封顶：只往小里封，不往大里抬（封顶只影响何时压缩）
+{
+  const innerWindow = (window) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, context: { contextWindow: window },
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => okInner('A'),
+    }),
+    stream: () => okInner('A'),
+  })
+
+  const capped = await mountPlugin(
+    { route: 'pool', model: 'X', contextWindowCap: 200000, members: [{ provider: 'a', model: 'm' }] },
+    { a: innerWindow(1000000) },
+  )
+  const cappedInfo = await capped.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('封顶生效', cappedInfo.context?.contextWindow, 200000)
+
+  const raised = await mountPlugin(
+    { route: 'pool', model: 'X', contextWindowCap: 4000000, members: [{ provider: 'a', model: 'm' }] },
+    { a: innerWindow(1000000) },
+  )
+  const raisedInfo = await raised.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('封顶值比成员窗口大时不抬高', raisedInfo.context?.contextWindow, 1000000)
+}
+
+// 3x. 适配器必须实现 dsh 直接调用的图片能力方法：缺了就是 TypeError，
+//     用户看到的是"切换模型时无法压缩对话"（压缩前要测 token，测 token 要计价）。
+{
+  const innerWithPricing = {
+    ...fakeInner(async function* () {
+      yield { type: 'text-delta', index: 0, text: 'A' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }),
+    imageRequestPricing: () => ({ perImage: 100 }),
+    imageRequestTarget: (provider, model, image) => ({
+      width: image.width / 2, height: image.height / 2, maxBytes: 123,
+    }),
+  }
+  const withCap = await mountPlugin(
+    { route: 'pool', model: 'X', members: [{ provider: 'a', model: 'm' }] },
+    { a: innerWithPricing },
+  )
+  const adapter = withCap.registered.get('pool').adapter
+  eq('实现了图片计价', typeof adapter.imageRequestPricing, 'function')
+  eq('实现了图片投送目标', typeof adapter.imageRequestTarget, 'function')
+  eq('计价转发给成员', JSON.stringify(adapter.imageRequestPricing('pool', 'X')), '{"perImage":100}')
+  eq(
+    '投送目标转发给成员',
+    JSON.stringify(adapter.imageRequestTarget('pool', 'X', { width: 100, height: 50, bytes: 999 })),
+    '{"width":50,"height":25,"maxBytes":123}',
+  )
+
+  // 成员压根没实现这两个方法：不能炸，退回平台默认
+  const plain = await mountPlugin(
+    { route: 'pool', model: 'X', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const plainAdapter = plain.registered.get('pool').adapter
+  eq('成员没有计价时返回 undefined', plainAdapter.imageRequestPricing('pool', 'X'), undefined)
+  eq(
+    '成员没有投送目标时原样送',
+    JSON.stringify(plainAdapter.imageRequestTarget('pool', 'X', { width: 10, height: 20, bytes: 30 })),
+    '{"width":10,"height":20,"maxBytes":30}',
+  )
+}
+
+// ---------- 4. 手动检测（探针） ----------
+
+// 4a. 检测成功：清掉已有冷却，结论 ok，请求不带思考档位、压到最低输出
+{
+  const seen = []
+  const counting = fakeInner(async function* (options) {
+    seen.push(options)
+    yield { type: 'text-delta', index: 0, text: 'pong' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: counting },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'quota', { code: 'QUOTA', message: '用尽' })
+  eq('检测前在冷却', plugin.snapshot('pool')[0].cooling, true)
+
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('检测结论 ok', result.status, 'ok')
+  eq('检测带回样例', result.sample, 'pong')
+  eq('检测后冷却已清', plugin.snapshot('pool')[0].cooling, false)
+  eq('探针请求不带思考档位', seen[0].reasoningEffort, undefined)
+  eq('探针请求压了输出上限', seen[0].maxTokens, 8)
+  eq('快照行挂上探针结论', plugin.snapshot('pool')[0].probe.status, 'ok')
+  mounted.dispose()
+}
+
+// 4b. 检测失败：按类别刷新冷却，结论 fail 带 kind/code/cooldownMs
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', '还是用尽') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('检测结论 fail', result.status, 'fail')
+  eq('失败归类 quota', result.kind, 'quota')
+  eq('失败带 code', result.code, 'QUOTA')
+  check('失败给了正数冷却时长', typeof result.cooldownMs === 'number' && result.cooldownMs > 0)
+  eq('失败后成员在冷却', plugin.snapshot('pool')[0].cooling, true)
+  eq('快照探针结论 fail', plugin.snapshot('pool')[0].probe.status, 'fail')
+  mounted.dispose()
+}
+
+// 4c. 成员指向的服务商已被删（没有适配器）：报 NO_ADAPTER，不发请求
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'ghost', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const ghost = plugin.snapshot('pool').find(member => member.provider === 'ghost')
+  const result = await plugin.probeMember(poolSnap, ghost, { force: true })
+  eq('无适配器报 error', result.status, 'error')
+  eq('错误码 NO_ADAPTER', result.code, 'NO_ADAPTER')
+  mounted.dispose()
+}
+
+// 4d. 思考模型把 maxTokens 花在推理上、没吐正文：只要是正常 finish 就算健康，样例取思考内容
+{
+  const reasoningOnly = fakeInner(async function* () {
+    yield { type: 'reasoning-delta', index: 0, text: '思考中' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: reasoningOnly },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'config', { code: 'X', message: '先冷却' })
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('只有思考内容也判通过', result.status, 'ok')
+  eq('样例回退取思考文本', result.sample, '思考中')
+  eq('通过后清掉冷却', plugin.snapshot('pool')[0].cooling, false)
+  mounted.dispose()
+}
+
+// 4f. 流在 finish 之前就断了：判 STREAM_CLOSED，按传输类失败冷却
+{
+  const noFinish = fakeInner(async function* () {
+    yield { type: 'text-delta', index: 0, text: '半截' }
+    // 故意不吐 finish 就让生成器结束
+  })
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: noFinish },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('无 finish 判失败', result.status, 'fail')
+  eq('失败码 STREAM_CLOSED', result.code, 'STREAM_CLOSED')
+  mounted.dispose()
+}
+
+// 4e. 节流窗内不重复发请求；并发两次靠 inflight 去重，只发一次
+{
+  let calls = 0
+  const counting = fakeInner(async function* () {
+    calls += 1
+    yield { type: 'text-delta', index: 0, text: 'ok' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: counting },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+
+  const first = await plugin.probeMember(poolSnap, memberSnap)
+  eq('首次探针刺了一次', calls, 1)
+  const second = await plugin.probeMember(poolSnap, memberSnap)
+  eq('节流窗内不重复发请求', calls, 1)
+  eq('节流返回上一次结论', second.at, first.at)
+
+  const [r1, r2] = await Promise.all([
+    plugin.probeMember(poolSnap, memberSnap, { force: true }),
+    plugin.probeMember(poolSnap, memberSnap, { force: true }),
+  ])
+  eq('并发去重只再发一次', calls, 2)
+  eq('并发拿到同一条结论', r1.at, r2.at)
+  mounted.dispose()
+}
+
+rmSync(tmp, { recursive: true, force: true })
+
+console.log(`\nPASS ${pass}  FAIL ${fail}`)
+if (fail > 0) {
+  console.log('\n失败明细：')
+  for (const line of failures) console.log(`  - ${line}`)
+  process.exit(1)
+}

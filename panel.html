@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>号池管理</title>
+<style>
+  :root {
+    --bg: #0f1216;
+    --card: #161b22;
+    --card-2: #1c2230;
+    --line: #262d3a;
+    --ink: #e6edf3;
+    --ink-2: #8b949e;
+    --accent: #4f9cf9;
+    --good: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 22px 26px 16px;
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    background: rgba(15, 18, 22, .94);
+    backdrop-filter: blur(8px);
+    z-index: 5;
+  }
+  h1 { margin: 0 0 4px; font-size: 19px; font-weight: 650; letter-spacing: .3px; }
+  .sub { margin: 0; color: var(--ink-2); font-size: 13px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+  .grow { flex: 1; }
+  button {
+    background: var(--card-2);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: .14s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #2b7ff5; }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  button.icon { padding: 4px 9px; font-size: 12px; }
+  main { padding: 20px 26px 70px; display: flex; flex-direction: column; gap: 16px; max-width: 1180px; }
+  .pool { background: var(--card); border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
+  .pool.off { opacity: .62; }
+  .pool-head { display: flex; gap: 10px; align-items: center; padding: 13px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .name {
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    color: var(--ink); font: inherit; font-size: 15px; font-weight: 620;
+    padding: 4px 8px; min-width: 120px; max-width: 320px;
+  }
+  .name:hover { border-color: var(--line); }
+  .name:focus { outline: none; border-color: var(--accent); background: var(--bg); }
+  .tag {
+    font-size: 11.5px; color: var(--ink-2); border: 1px solid var(--line);
+    border-radius: 20px; padding: 2px 9px; white-space: nowrap;
+  }
+  .tag.ok { color: var(--good); border-color: rgba(63,185,80,.4); }
+  .tag.bad { color: var(--warn); border-color: rgba(210,153,34,.4); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; font-weight: 500; color: var(--ink-2); font-size: 12px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 7px 10px; border-bottom: 1px solid rgba(38,45,58,.55); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  td.mono, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  td.num { color: var(--ink-2); width: 42px; }
+  .dim { color: var(--ink-2); }
+  .state { font-size: 12px; white-space: nowrap; }
+  .state i { font-style: normal; }
+  .state.ready { color: var(--good); }
+  .state.cool { color: var(--warn); }
+  .state.off2 { color: var(--ink-2); }
+  .acts { display: flex; gap: 5px; justify-content: flex-end; }
+  .add { display: flex; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); background: rgba(28,34,48,.35); flex-wrap: wrap; align-items: center; }
+  select, input[type=text] {
+    background: var(--bg); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 9px; font: inherit; font-size: 13px; max-width: 240px;
+  }
+  select:focus, input[type=text]:focus { outline: none; border-color: var(--accent); }
+  .toast {
+    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+    background: #22272e; border: 1px solid var(--line); color: var(--ink);
+    padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0;
+    pointer-events: none; transition: .2s; max-width: 90vw;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: var(--bad); color: #ffb4ae; }
+  .empty { padding: 34px; text-align: center; color: var(--ink-2); }
+  .shell { border-left: 2px solid var(--line); padding-left: 12px; margin-bottom: 14px; }
+  .shell-head { display: flex; gap: 8px; align-items: center; margin: 2px 0 9px; }
+  .shell-title { font-size: 14px; font-weight: 650; }
+  .hint { color: var(--ink-2); font-size: 12.5px; padding: 0 16px 12px; }
+  code { background: rgba(110,118,129,.18); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>号池管理</h1>
+  <p class="sub">每个号池在模型选择器里是一条独立线路。成员、顺序、冷却全部各记各的 —— 一个池子烧完了，另一个池子照常跑。</p>
+  <div class="bar">
+    <button class="primary" id="create">＋ 新建号池</button>
+    <button id="refresh">刷新</button>
+    <span class="grow"></span>
+    <span class="dim" id="meta">…</span>
+  </div>
+</header>
+<main id="pools"><div class="empty">读取中…</div></main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id)
+let state = { pools: [], registered: [], blocked: [] }
+let candidates = []
+let candidateMap = new Map()
+let editing = false
+
+function toast(text, isError) {
+  const el = $('toast')
+  el.textContent = text
+  el.className = `toast show${isError ? ' err' : ''}`
+  clearTimeout(el._t)
+  el._t = setTimeout(() => { el.className = 'toast' }, isError ? 4200 : 2200)
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
+  if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`)
+  return data
+}
+
+async function loadState() {
+  const data = await api('/api/state')
+  state = data
+  render()
+}
+
+async function loadCandidates() {
+  try {
+    const data = await api('/api/candidates')
+    candidates = data.providers || []
+    candidateMap = new Map(candidates.map(p => [p.route, p.models || []]))
+  } catch (e) {
+    candidates = []
+  }
+}
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag)
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') node.className = v
+    else if (k === 'text') node.textContent = v
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v)
+    else if (v !== undefined && v !== null) node.setAttribute(k, v)
+  }
+  for (const child of children) node.append(child)
+  return node
+}
+
+function fmtLeft(seconds) {
+  if (seconds === undefined || seconds === null) return ''
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  if (h > 0) return `${h} 小时 ${m} 分`
+  if (m > 0) return `${m} 分`
+  return `${seconds} 秒`
+}
+
+/** 1048576 → 1M；8192 → 8K。 */
+function fmtTokens(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+  if (value >= 1048576) return `${Math.round(value / 104857.6) / 10}M`.replace('.0M', 'M')
+  if (value >= 1024) return `${Math.round(value / 102.4) / 10}K`.replace('.0K', 'K')
+  return String(value)
+}
+
+function capacityText(member) {
+  const capacity = member.capacity
+  if (capacity === undefined) return ''
+  if (capacity.unknown === true) return '容量：读不到'
+  const parts = []
+  const context = fmtTokens(capacity.contextWindow)
+  const output = fmtTokens(capacity.maxTokens)
+  if (context !== '') parts.push(`上下文 ${context}`)
+  if (output !== '') parts.push(`输出 ${output}`)
+  if (Array.isArray(capacity.input) && capacity.input.length > 0) {
+    parts.push(capacity.input.map(item => (item === 'image' ? '图片' : item === 'text' ? '文本' : item)).join('/'))
+  }
+  return parts.length === 0 ? '容量：未声明' : parts.join(' · ')
+}
+
+/** 手动检测结论一行：running 蓝、通过 绿、未恢复/异常 红。没探过返回空节点。 */
+function probeLine(member) {
+  const probe = member.probe
+  if (!probe) return document.createTextNode('')
+  const when = new Date(probe.at).toLocaleTimeString()
+  let color = '#58a6ff'
+  let text = '检测中…'
+  if (probe.status === 'ok') {
+    color = '#3fb950'
+    text = `检测通过 · ${when} · ${(probe.elapsedMs / 1000).toFixed(1)}s`
+    if (probe.sample) text += ` · 回“${probe.sample}”`
+  } else if (probe.status === 'fail' || probe.status === 'error') {
+    color = '#f85149'
+    const reason = probe.message || probe.code || probe.kind || ''
+    text = `检测未恢复 · ${when}${reason ? ` · ${reason.slice(0, 60)}` : ''}`
+  }
+  return el('div', { class: 'mono', style: `color:${color}`, title: probe.message || text, text })
+}
+
+/** 哪些号池是展开的。默认全部收起。 */
+const openState = new Map()
+
+function render() {
+  const main = $('pools')
+  main.textContent = ''
+  const pools = state.pools || []
+  $('meta').textContent = `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`
+  if (pools.length === 0) {
+    main.append(el('div', { class: 'empty', text: '还没有号池，点左上角新建一个。' }))
+    return
+  }
+  // 按壳子归组：同一个壳子下的池排在一起。只影响排版，后台每条池仍是独立路由。
+  const shells = []
+  const shellIndex = new Map()
+  for (const pool of pools) {
+    const key = pool.shell ?? pool.route
+    if (!shellIndex.has(key)) {
+      const shell = { key, title: pool.shellTitle ?? key, pools: [] }
+      shellIndex.set(key, shell)
+      shells.push(shell)
+    }
+    shellIndex.get(key).pools.push(pool)
+  }
+  for (const shell of shells) {
+    if (shell.pools.length === 1) {
+      main.append(renderPool(shell.pools[0], pools.indexOf(shell.pools[0]), pools.length))
+      continue
+    }
+    const wrap = el('div', { class: 'shell' })
+    wrap.append(el('div', { class: 'shell-head' }, [
+      el('span', { class: 'shell-title', text: shell.title }),
+      el('span', { class: 'tag', text: `${shell.pools.length} 个小池` }),
+      el('span', { class: 'dim', text: '后台仍是各自独立的线路' }),
+    ]))
+    for (const pool of shell.pools) wrap.append(renderPool(pool, pools.indexOf(pool), pools.length))
+    main.append(wrap)
+  }
+  if ((state.blocked || []).length > 0) {
+    const note = el('div', { class: 'hint' })
+    note.append(el('span', { text: '这些号池挂不上去：' }))
+    for (const item of state.blocked) {
+      note.append(el('code', { text: `${item.route} — ${item.why}` }))
+      note.append(document.createTextNode(' '))
+    }
+    main.append(note)
+  }
+}
+
+function renderPool(pool, index, total) {
+  const ready = pool.readyCount === undefined ? pool.members.filter(m => m.ready).length : pool.readyCount
+  const cooling = pool.coolingCount ?? 0
+  const dead = pool.deadCount ?? 0
+  const isOpen = openState.get(pool.route) === true
+  const card = el('div', { class: `pool${pool.registered ? '' : ' off'}` })
+
+  const nameInput = el('input', { class: 'name', type: 'text', value: pool.displayName })
+  nameInput.addEventListener('focus', () => { editing = true })
+  nameInput.addEventListener('blur', async () => {
+    editing = false
+    const next = nameInput.value.trim()
+    if (next === '' || next === pool.displayName) { nameInput.value = pool.displayName; return }
+    try {
+      await api('/api/pool/rename', { route: pool.route, name: next })
+      toast(`改名为「${next}」`)
+      await loadState()
+    } catch (e) {
+      nameInput.value = pool.displayName
+      toast(e.message, true)
+    }
+  })
+  nameInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') nameInput.blur()
+    if (event.key === 'Escape') { nameInput.value = pool.displayName; nameInput.blur() }
+  })
+
+  const summaryParts = [`${pool.members.length} 成员`, `${ready} 可用`]
+  if (cooling > 0) summaryParts.push(`${cooling} 冷却`)
+  if (dead > 0) summaryParts.push(`${dead} 已删除`)
+  if (cooling > 0 && pool.nextRecoverySeconds) summaryParts.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
+
+  const head = el('div', { class: 'pool-head' }, [
+    el('button', {
+      class: 'icon',
+      text: isOpen ? '▾' : '▸',
+      title: isOpen ? '收起' : '展开成员',
+      onclick: () => {
+        openState.set(pool.route, !isOpen)
+        render()
+      },
+    }),
+    nameInput,
+    el('span', { class: `tag${pool.registered ? ' ok' : ' bad'}`, text: pool.registered ? '在模型选择器里' : '未挂上' }),
+    el('span', { class: 'tag mono', text: pool.route }),
+    el('span', { class: 'tag mono', text: pool.model, title: '池对外只暴露这一个模型编号；前端不用换' }),
+    pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
+      ? el('span', {
+        class: 'tag',
+        text: `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`,
+        title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
+      })
+      : document.createTextNode(''),
+    el('span', { class: `tag${dead > 0 ? ' bad' : ''}`, text: summaryParts.join(' · ') }),
+    el('span', { class: 'grow' }),
+    el('button', {
+      class: 'icon',
+      text: '复制',
+      title: '复制这个号池的全部成员和顺序，得到一个完全独立的池子',
+      onclick: async () => {
+        try {
+          const data = await api('/api/pool/create', { from: pool.route })
+          toast(`已复制成「${data.result.displayName}」`)
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      class: 'icon',
+      text: pool.shareCooldown ? '冷却：共享' : '冷却：独立',
+      title: '独立 = 这个池的冷却只记在自己账上；共享 = 同一个 key 在其他池被冷却时这里也算冷却',
+      onclick: async () => {
+        try {
+          await api('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
+          toast(pool.shareCooldown ? '冷却改成独立记账' : '冷却改成跟其他池共享')
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      class: 'icon', text: '↑', title: '整体上移', disabled: index === 0 ? 'disabled' : undefined,
+      onclick: async () => {
+        try { await api('/api/pool/move', { route: pool.route, dir: -1 }); await loadState() }
+        catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      class: 'icon', text: '↓', title: '整体下移', disabled: index === total - 1 ? 'disabled' : undefined,
+      onclick: async () => {
+        try { await api('/api/pool/move', { route: pool.route, dir: 1 }); await loadState() }
+        catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      class: 'icon', text: '清冷却', title: '把这个池里所有成员立刻放回调度',
+      onclick: async () => {
+        try {
+          const data = await api('/api/reset', { route: pool.route })
+          toast(`清了 ${data.result.cleared.length} 个`)
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      class: 'icon danger', text: '删除', disabled: total <= 1 ? 'disabled' : undefined,
+      title: total <= 1 ? '至少要留一个号池' : '删掉这个号池',
+      onclick: async () => {
+        if (!confirm(`删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`)) return
+        try { await api('/api/pool/delete', { route: pool.route }); toast('已删除'); await loadState() }
+        catch (e) { toast(e.message, true) }
+      },
+    }),
+  ])
+  card.append(head)
+
+  if (!isOpen) {
+    // 收起状态：只留一行概要；有失效成员时明确写出来。
+    if (dead > 0) {
+      card.append(el('div', { class: 'hint' }, [
+        el('span', { text: `${dead} 个成员指向已经被删掉的服务商，轮转时不会用它们。展开后可一键清理。` }),
+      ]))
+    }
+    return card
+  }
+
+  const table = el('table')
+  table.append(el('thead', {}, [el('tr', {}, [
+    el('th', { text: '序' }),
+    el('th', { text: '成员 / 容量' }),
+    el('th', { text: '服务商 / 模型' }),
+    el('th', { text: '思考' }),
+    el('th', { text: '状态 / 统计' }),
+    el('th', { text: '' }),
+  ])]))
+  const tbody = el('tbody')
+  pool.members.forEach((member, mIndex) => {
+    const status = member.available === false
+      ? el('span', { class: 'state', style: 'color:#f85149', text: '服务商已删除' })
+      : !member.enabled
+        ? el('span', { class: 'state off2', text: '已停用' })
+        : member.cooling
+          ? el('span', { class: 'state cool' }, [
+              el('i', { text: `冷却 ${fmtLeft(member.coolingSecondsLeft)}` }),
+              member.lastKind ? el('i', { text: ` · ${member.lastKind}` }) : document.createTextNode(''),
+            ])
+          : el('span', { class: 'state ready', text: '可用' })
+
+    const stats = [
+      `成功 ${member.okCount}`,
+      member.failCount > 0 ? `失败 ${member.failCount}` : '',
+      member.lastOkAt ? `上次成功 ${new Date(member.lastOkAt).toLocaleTimeString()}` : '',
+    ].filter(part => part !== '').join(' · ')
+
+    // 思考档位：只有这个成员真的声明了档位时才给下拉，否则显示 —。
+    const effortCell = (() => {
+      const efforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
+      if (efforts.length === 0) {
+        return el('td', {
+          class: 'mono dim',
+          text: '—',
+          title: '这个服务商没声明思考档位：它照常参与轮转，但会话里选了档位也不会把档位字段发给它，走它自己的默认思考强度（不会被上游以"不支持该档位"打回）',
+        })
+      }
+      const select = el('select')
+      select.append(el('option', { value: '', text: '跟随' }))
+      for (const id of efforts) select.append(el('option', { value: id, text: id }))
+      select.value = member.reasoningEffort ?? ''
+      select.addEventListener('change', async () => {
+        try {
+          await api('/api/member/reasoning', { route: pool.route, label: member.label, reasoningEffort: select.value })
+          await loadState()
+        } catch (e) {
+          select.value = member.reasoningEffort ?? ''
+          toast(e.message, true)
+        }
+      })
+      return el('td', {}, [select])
+    })()
+
+    const actions = el('div', { class: 'acts' }, [
+      el('button', {
+        class: 'icon', text: '↑', disabled: mIndex === 0 ? 'disabled' : undefined,
+        title: '往前排（先试它）',
+        onclick: async () => {
+          try { await api('/api/member/move', { route: pool.route, label: member.label, dir: -1 }); await loadState() }
+          catch (e) { toast(e.message, true) }
+        },
+      }),
+      el('button', {
+        class: 'icon', text: '↓', disabled: mIndex === pool.members.length - 1 ? 'disabled' : undefined,
+        title: '往后排',
+        onclick: async () => {
+          try { await api('/api/member/move', { route: pool.route, label: member.label, dir: 1 }); await loadState() }
+          catch (e) { toast(e.message, true) }
+        },
+      }),
+      el('button', {
+        class: 'icon', text: '检测',
+        title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
+        onclick: async (event) => {
+          const button = event.currentTarget
+          button.disabled = true
+          button.textContent = '检测中'
+          try {
+            await api('/api/member/probe', { route: pool.route, label: member.label, force: true })
+            await loadState()
+          } catch (e) {
+            toast(e.message, true)
+            button.disabled = false
+            button.textContent = '检测'
+          }
+        },
+      }),
+      el('button', {
+        class: 'icon', text: member.enabled ? '停用' : '启用',
+        onclick: async () => {
+          try { await api('/api/member/toggle', { route: pool.route, label: member.label, enabled: !member.enabled }); await loadState() }
+          catch (e) { toast(e.message, true) }
+        },
+      }),
+      el('button', {
+        class: 'icon danger', text: '移除', disabled: pool.members.length <= 1 ? 'disabled' : undefined,
+        onclick: async () => {
+          if (!confirm(`从「${pool.displayName}」移除 ${member.label}？`)) return
+          try { await api('/api/member/remove', { route: pool.route, label: member.label }); toast('已移除'); await loadState() }
+          catch (e) { toast(e.message, true) }
+        },
+      }),
+    ])
+
+    tbody.append(el('tr', {}, [
+      el('td', { class: 'num', text: String(mIndex + 1) }),
+      el('td', {}, [
+        el('div', { text: member.label }),
+        el('div', { class: 'mono dim', text: capacityText(member) }),
+      ]),
+      el('td', {}, [
+        el('div', { class: 'mono dim', text: member.provider }),
+        el('div', { class: 'mono dim', text: member.model }),
+      ]),
+      effortCell,
+      el('td', {}, [
+        el('div', {}, [status]),
+        el('div', { class: 'mono dim', text: stats }),
+        member.cooling && member.lastMessage
+          ? el('div', { class: 'mono dim', title: member.lastMessage, text: member.lastMessage.slice(0, 80) })
+          : document.createTextNode(''),
+        probeLine(member),
+      ]),
+      el('td', {}, [actions]),
+    ]))
+  })
+  table.append(tbody)
+  card.append(table)
+
+  // 添加成员：服务商 → 模型
+  const providerSelect = el('select')
+  providerSelect.append(el('option', { value: '', text: '选服务商…' }))
+  for (const item of candidates) {
+    const label = item.name && item.name !== item.route ? `${item.name}（${item.route}）` : item.route
+    providerSelect.append(el('option', { value: item.route, text: label }))
+  }
+  if (candidates.length === 0) {
+    providerSelect.append(el('option', { value: '', text: '（还没读到服务商，点刷新）' }))
+  }
+  const modelSelect = el('select')
+  modelSelect.append(el('option', { value: '', text: '选模型…' }))
+  const fillModels = (route) => {
+    modelSelect.textContent = ''
+    const models = candidateMap.get(route) || []
+    if (models.length === 0) {
+      modelSelect.append(el('option', { value: '', text: '（手动填模型名）' }))
+      return
+    }
+    modelSelect.append(el('option', { value: '', text: '选模型…' }))
+    for (const model of models) modelSelect.append(el('option', { value: model.id, text: model.id }))
+  }
+  providerSelect.addEventListener('change', () => fillModels(providerSelect.value))
+
+  const modelInput = el('input', { type: 'text', placeholder: '模型名', style: 'display:none' })
+  modelSelect.addEventListener('change', () => {
+    modelInput.style.display = modelSelect.value === '' && (candidateMap.get(providerSelect.value) || []).length === 0 ? '' : 'none'
+  })
+
+  const addRow = el('div', { class: 'add' }, [
+    el('span', { class: 'dim', text: '加一个成员：' }),
+    providerSelect,
+    modelSelect,
+    modelInput,
+    el('button', {
+      class: 'icon', text: '添加',
+      onclick: async () => {
+        const provider = providerSelect.value
+        const model = modelSelect.value || modelInput.value.trim()
+        if (!provider) { toast('先选服务商', true); return }
+        if (!model) { toast('先选或填模型', true); return }
+        try {
+          await api('/api/member/add', { route: pool.route, provider, model })
+          toast(`已加 ${provider} / ${model}`)
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('span', { class: 'grow' }),
+    el('span', { class: 'dim', text: '对外模型：' }),
+    el('input', {
+      type: 'text',
+      value: pool.model,
+      title: '池对外只暴露这一个模型编号；改了它，原来指向旧号的会话要重新选一次',
+      onchange: async (event) => {
+        const next = event.target.value.trim()
+        if (next === '' || next === pool.model) { event.target.value = pool.model; return }
+        try {
+          await api('/api/pool/model', { route: pool.route, model: next })
+          toast(`对外模型改成 ${next}`)
+          await loadState()
+        } catch (e) { event.target.value = pool.model; toast(e.message, true) }
+      },
+    }),
+    dead > 0
+      ? el('button', {
+        class: 'icon danger', text: `清理 ${dead} 个失效成员`,
+        title: '把指向已被删除的服务商的成员一次清出去',
+        onclick: async () => {
+          try {
+            const data = await api('/api/pool/prune', { route: pool.route })
+            toast(`清掉 ${data.result.removed.length} 个：${data.result.removed.join('、')}`)
+            await loadState()
+          } catch (e) { toast(e.message, true) }
+        },
+      })
+      : document.createTextNode(''),
+  ])
+  card.append(addRow)
+  return card
+}
+
+$('refresh').addEventListener('click', async () => {
+  await loadCandidates()
+  await loadState()
+  toast('已刷新')
+})
+
+$('create').addEventListener('click', async () => {
+  const name = prompt('新号池叫什么？（比如「个人用」「QooTa 产品」）', `号池 ${(state.pools || []).length + 1}`)
+  if (name === null) return
+  const from = (state.pools || [])[0]
+  try {
+    if (from !== undefined) {
+      const data = await api('/api/pool/create', { name: name.trim() || undefined, from: from.route })
+      toast(`已新建「${data.result.displayName}」，成员从「${from.displayName}」复制过来`)
+    } else {
+      // 一个池都没有（刚装好）：拿第一个可用服务商的第一个模型起个头，成员进来再加。
+      const seed = (candidates || []).find(item => (item.models || []).length > 0)
+      if (seed === undefined) { toast('这台机器上还没有可用的服务商，先去配一个再回来建号池', true); return }
+      const data = await api('/api/pool/create', {
+        name: name.trim() || undefined,
+        members: [{ provider: seed.route, model: seed.models[0].id }],
+      })
+      toast(`已新建「${data.result.displayName}」，进来再加成员`)
+    }
+    await loadState()
+  } catch (e) { toast(e.message, true) }
+})
+
+// 10 秒自刷新，正在改名时不打断输入
+setInterval(() => {
+  if (editing) return
+  loadState().catch(() => {})
+}, 10000)
+
+// 顶层 await 只能在 module 里用，这里显式包一层
+;(async () => {
+  await loadCandidates()
+  await loadState()
+})().catch((error) => toast(`加载失败：${error.message}`, true))
+</script>
+</body>
+</html>

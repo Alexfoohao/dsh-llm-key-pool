@@ -1,0 +1,47 @@
+{
+  "name": "dsh-llm-key-pool",
+  "version": "0.3.0",
+  "description": "号池：把几个已配置好的模型路由串成一条自动切换的线路，某个 key 没额度就换下一个。Key pools for DeepSeek Harness — several configured providers behind one route with automatic failover, per-pool cooldown, and a settings panel.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "panel.html",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "README.md",
+    "INSTALL.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "llm",
+    "quota",
+    "failover",
+    "api-key"
+  ],
+  "license": "MIT"
+}

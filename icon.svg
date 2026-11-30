@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="API key pool">
+  <rect width="64" height="64" rx="14" fill="#0f2a3d"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16 22h10a6 6 0 0 1 6 6v8a6 6 0 0 0 6 6h10" stroke="#2b6f8f" stroke-width="2.5"/>
+    <path d="M16 42h10a6 6 0 0 0 6-6" stroke="#2b6f8f" stroke-width="2.5"/>
+    <path d="M22 16v6" stroke="#2b6f8f" stroke-width="2.5"/>
+  </g>
+  <circle cx="16" cy="20" r="4.5" fill="#4fd1c5"/>
+  <circle cx="16" cy="44" r="4.5" fill="#f6ad55"/>
+  <circle cx="48" cy="42" r="5" fill="#4fd1c5"/>
+  <circle cx="32" cy="30" r="3.5" fill="#e6f7ff"/>
+</svg>

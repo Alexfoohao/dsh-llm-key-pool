@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Key pools (multiple pools, automatic failover)",
+    "description": "Turns several already-configured model routes into a key pool: when one key hits its 5-hour window, weekly quota, a rate limit, or stops working, the pool moves to the next member and the turn keeps going. Several pools can be mounted at once; each pool is an independent route in the model selector with its own members, order and cooldown, so exhausting one never affects another. Manage it right in Settings → Models, at the bottom under the provider list (duplicate, rename, reorder, add or remove members, effective immediately); a standalone page is also available at http://127.0.0.1:4111/. Members keep their own apiKeyEnv; no key is stored here. Pools and cooldowns live in $DSH_HOME/llm-key-pool.json. Ships five tools: llm_pool_list / llm_pool_status / llm_pool_reset / llm_pool_create / llm_pool_edit."
+  }
+}
