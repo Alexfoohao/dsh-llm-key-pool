@@ -1735,10 +1735,16 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // 只放行本机回环页面（DSH 设置页、独立面板）跨端口读这个管理接口。
-  // 不回 '*' ：否则任何人只要让你浏览器打开一个网页，那个网页的脚本就能读走你的
-  // 号池成员列表、并且以你的身份改号池（本机服务默认信任来源）。
+  // 只放行两类本机页面读这个管理接口，不回 '*'：
+  //   1. 回环 http 页面（浏览器里打开的独立面板、dsh web）
+  //   2. 桌面端渲染进程的 dsh-app://app —— Electron 桌面版把界面挂在自定义协议下，
+  //      它不是 http 来源，上面的回环正则匹配不到，会连自己的设置页都被 403 挡掉。
+  // 外站网页伪造不了这个 Origin（浏览器禁止页面自定义 Origin 头），所以放行它是安全的。
   const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
+  // 桌面端把界面挂在自定义协议下：设置页在 dsh-app://app，壳层页面在 dsh-app://shell。
+  const DESKTOP_ORIGIN = /^dsh-app:\/\/(app|shell)$/i
+  const OWN_ORIGIN = origin =>
+    typeof origin === 'string' && (LOOPBACK_ORIGIN.test(origin) || DESKTOP_ORIGIN.test(origin))
 
   function corsHeaders(req) {
     const headers = {
@@ -1748,7 +1754,7 @@ export function apply(ctx, rawConfig = {}) {
       vary: 'origin',
     }
     const origin = req?.headers?.origin
-    if (typeof origin === 'string' && LOOPBACK_ORIGIN.test(origin)) {
+    if (OWN_ORIGIN(origin)) {
       headers['access-control-allow-origin'] = origin
     }
     return headers
@@ -1758,7 +1764,7 @@ export function apply(ctx, rawConfig = {}) {
   function originAllowed(req) {
     const origin = req?.headers?.origin
     if (origin === undefined || origin === '') return true
-    return typeof origin === 'string' && LOOPBACK_ORIGIN.test(origin)
+    return OWN_ORIGIN(origin)
   }
 
   function sendJson(res, code, value) {

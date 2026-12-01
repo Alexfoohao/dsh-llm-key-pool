@@ -586,6 +586,30 @@ async function mountPlugin(config, inners, extra = {}) {
   const preflightEvil = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: 'https://evil.example' } })
   eq('外站预检不发放行头', preflightEvil.headers.get('access-control-allow-origin'), null)
 
+  // 桌面版：Electron 把界面挂在自定义协议 dsh-app://app 下，它的 Origin 不是 http，
+  // 早期只认回环 http 正则，会把桌面端自己的设置页 403 挡掉（页面报 Failed to fetch）。
+  const desk = await fetch(`${base}/api/state`, { headers: { origin: 'dsh-app://app' } })
+  eq('桌面版 dsh-app://app 能读状态', desk.status, 200)
+  eq('桌面版拿到回显的来源', desk.headers.get('access-control-allow-origin'), 'dsh-app://app')
+  const deskPre = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: 'dsh-app://app' } })
+  eq('桌面版预检 204', deskPre.status, 204)
+  eq('桌面版预检也回显来源', deskPre.headers.get('access-control-allow-origin'), 'dsh-app://app')
+  const deskPost = await fetch(`${base}/api/pool/rename`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'dsh-app://app' },
+    body: JSON.stringify({ route: 'pool', name: 'pool' }),
+  })
+  eq('桌面版能改号池（说明整个管理接口都通了）', deskPost.status, 200)
+  // 壳层页面 dsh-app://shell 也是桌面端自己的页面，同样放行
+  const shell = await fetch(`${base}/api/state`, { headers: { origin: 'dsh-app://shell' } })
+  eq('桌面壳层 dsh-app://shell 能读状态', shell.status, 200)
+  eq('壳层拿到回显的来源', shell.headers.get('access-control-allow-origin'), 'dsh-app://shell')
+  // 放行 dsh-app 不能顺带放行别的自定义协议或伪造形式
+  for (const badOrigin of ['dsh-app://other', 'dsh-app://app.evil.com', 'dsh-app://app/x', 'file://', 'app://app', 'dsh-app://shell.evil']) {
+    const r = await fetch(`${base}/api/state`, { headers: { origin: badOrigin } })
+    eq(`非本机来源被拒：${badOrigin}`, r.status, 403)
+  }
+
   dispose()
   await new Promise(resolve => setTimeout(resolve, 100))
 }
