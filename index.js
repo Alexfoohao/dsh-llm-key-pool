@@ -222,11 +222,19 @@ function asPositiveNumber(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
 }
 
-/** 上游在错误里给出"什么时候恢复"的几种写法。 */
+/**
+ * 上游在错误里给出"什么时候恢复"的几种写法。
+ *
+ * 时区偏移必须一起吞进捕获组：豆包这类上游写的是
+ *   05-hour usage quota. It will reset at 2026-12-01 15:53:35 +0800 CST
+ * 只抓到 "2026-12-01 15:53:35" 会把北京时间当 UTC 再补一个 Z，等于把恢复时刻
+ * 往后推 8 小时 —— 上游说 15:53 恢复，插件钉到 23:53。额度白白废掉大半天。
+ */
 const RESET_PATTERNS = [
-  // reset_at / resets / reset at / 恢复时间 后面跟一个 ISO 时刻
-  /reset[^0-9]{0,24}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)/i,
-  /(?:恢复|重置)[^0-9]{0,8}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)/,
+  // reset_at / resets / reset at / 恢复时间 后面跟一个 ISO 时刻（含可选时区，
+  // 时区与时刻之间允许空格：豆包写的是 "15:53:35 +0800 CST"）
+  /reset[^0-9]{0,24}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)/i,
+  /(?:恢复|重置)[^0-9]{0,8}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)/,
 ]
 
 /**
@@ -240,9 +248,15 @@ export function resetAtFromMessage(message) {
   for (const pattern of RESET_PATTERNS) {
     const hit = pattern.exec(message)
     if (hit === null) continue
-    const raw = hit[1].replace(' ', 'T')
-    const withZone = /Z$|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : `${raw}Z`
-    const parsed = Date.parse(withZone)
+    let raw = hit[1].replace(' ', 'T').replace(/\s+/g, '')
+    // 上游已经写了时区（Z 或 ±HHMM / ±HH:MM）就用它，没写才按 UTC 补 Z。
+    // 补 Z 这一步只对"没带时区"的时间成立：带偏移的时间再补 Z 会解析失败，
+    // 带偏移却被剥掉会整体偏 8 小时。
+    const hasZone = /Z$|[+-]\d{2}:?\d{2}$/.test(raw)
+    if (!hasZone) raw = `${raw}Z`
+    // "2026-12-01T15:53:35+0800" 这种无冒号偏移在部分运行时上不被认，统一补冒号。
+    raw = raw.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+    const parsed = Date.parse(raw)
     if (Number.isFinite(parsed)) return parsed
   }
   return undefined

@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-key-pool",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Key pools for DeepSeek Harness: aggregate several configured model routes behind one route with automatic failover, per-pool cooldown, and an in-app settings panel.",
   "type": "module",
   "main": "index.js",

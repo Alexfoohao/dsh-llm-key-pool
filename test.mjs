@@ -68,6 +68,34 @@ eq(
 )
 eq('resetAt/读不出返回 undefined', resetAtFromMessage('rate limited, try later'), undefined)
 
+// 带时区偏移的写法必须按它自己声明的时区解析，不能被当成 UTC 再补一个 Z。
+// 这是真实踩过的坑：豆包写 "reset at 2026-12-01 15:53:35 +0800 CST"，
+// 把偏移丢掉就等于把恢复时刻往后推 8 小时，额度白废大半天。
+eq(
+  'resetAt/带 +0800 偏移按偏移解析',
+  resetAtFromMessage('You have exceeded the 5-hour usage quota. It will reset at 2026-12-01 15:53:35 +0800 CST.'),
+  Date.parse('2026-12-01T15:53:35+08:00'),
+)
+eq(
+  'resetAt/带 +08:00 冒号偏移按偏移解析',
+  resetAtFromMessage('reset at 2026-12-01T15:53:35+08:00'),
+  Date.parse('2026-12-01T15:53:35+08:00'),
+)
+eq(
+  'resetAt/带负偏移按偏移解析',
+  resetAtFromMessage('reset_at 2026-12-01 07:00:00 -0500'),
+  Date.parse('2026-12-01T12:00:00Z'),
+)
+eq(
+  'resetAt/Z 结尾仍按 UTC',
+  resetAtFromMessage('{"reset_at":"2026-12-01T09:15:31Z"}'),
+  Date.parse('2026-12-01T09:15:31Z'),
+)
+check(
+  'resetAt/偏移不会被当成 UTC（差 8 小时）',
+  resetAtFromMessage('reset at 2026-12-01 15:53:35 +0800') !== Date.parse('2026-12-01T15:53:35Z'),
+)
+
 // ---------- 1c. 上游原话里的密钥必须被抹掉 ----------
 
 const secretCases = [
