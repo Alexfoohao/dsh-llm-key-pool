@@ -1,0 +1,5 @@
+# 包内文件一律 LF：发布包要逐字节等于 git blob，不能被 core.autocrlf 转成 CRLF
+* text=auto eol=lf
+*.tgz binary
+*.png binary
+*.ico binary
