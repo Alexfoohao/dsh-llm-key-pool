@@ -4,6 +4,10 @@
 // （列表插槽，渲染在服务商行与「添加模型提供商」之后），这是官方支持的入口，
 // 不需要改 DSH 源码，也不需要构建步骤（React 从页面模块表里 require）。
 //
+// 外观一律走宿主的语义 token（--dsw-alias-*），后面挂 ds-bot 自己的 --bt-*
+// 做第二层兜底，最后才是硬编码值。这样在 DS Bot 自绘设置页、DSH 原生设置页、
+// 以及一个 token 都没有的极简壳里都不会出现「白字白底」。
+//
 // 数据从本机管理接口 http://127.0.0.1:4111 读写（那个服务由 index.js 起），
 // 两边是同一套操作，所以页面上做的事和独立面板完全等价。
 window.__ModuleLoader__.load({
@@ -13,59 +17,171 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API = 'http://127.0.0.1:4111'
-    const LINE = 'rgba(128,128,128,.28)'
-    const DIM = 'rgba(128,128,128,.95)'
 
-    const S = {
-      wrap: { marginTop: 18, paddingTop: 16, borderTop: `1px solid ${LINE}` },
-      head: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' },
-      title: { fontSize: 14, fontWeight: 600, margin: 0 },
-      sub: { fontSize: 12, color: DIM, margin: 0 },
-      card: { border: `1px solid ${LINE}`, borderRadius: 8, padding: 10, marginBottom: 10 },
-      row: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-      grow: { flex: 1 },
-      name: {
-        fontSize: 13, fontWeight: 600, color: 'inherit', background: 'transparent',
-        border: `1px solid transparent`, borderRadius: 5, padding: '2px 5px', minWidth: 90, maxWidth: 220,
-      },
-      badge: { fontSize: 11, color: DIM, border: `1px solid ${LINE}`, borderRadius: 20, padding: '1px 7px' },
-      mono: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 11, color: DIM },
-      table: { width: '100%', borderCollapse: 'collapse', fontSize: 12, marginTop: 6 },
-      th: { textAlign: 'left', fontWeight: 500, color: DIM, padding: '3px 5px', borderBottom: `1px solid ${LINE}`, whiteSpace: 'nowrap' },
-      td: { padding: '3px 5px', borderBottom: '1px solid rgba(128,128,128,.14)', verticalAlign: 'middle' },
-      err: { fontSize: 12, color: '#e5534b', margin: '6px 0' },
-      shell: { borderLeft: `2px solid ${LINE}`, paddingLeft: 10, marginBottom: 12 },
-      shellHead: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 },
-      shellTitle: { fontSize: 13, fontWeight: 650 },
-    }
+    // 整套样式只写一次。写法照抄 ds-bot：第一层 DSH token，第二层 --bt-*，
+    // 第三层才是字面量。局部变量收在 .klp 上，后面的规则一律引用局部变量。
+    const CSS = `
+.klp{
+  --klp-ink:var(--dsw-alias-label-primary,var(--bt-ink,#141414));
+  --klp-ink2:var(--dsw-alias-label-secondary,var(--bt-ink-2,rgba(120,120,120,.92)));
+  --klp-ink3:var(--dsw-alias-label-tertiary,var(--bt-ink-3,rgba(120,120,120,.7)));
+  --klp-on:var(--dsw-alias-label-on-color,var(--bt-main,#fff));
+  --klp-line:var(--dsw-alias-border-l2,var(--bt-line-2,rgba(128,128,128,.24)));
+  --klp-line-weak:var(--dsw-alias-border-l1,var(--bt-line-weak,rgba(128,128,128,.12)));
+  --klp-card:var(--dsw-alias-settings-card-fill,var(--bt-card,rgba(127,127,127,.05)));
+  --klp-stroke:var(--dsw-alias-settings-card-stroke,var(--bt-glass-rim,rgba(128,128,128,.18)));
+  --klp-hover:var(--dsw-alias-interactive-bg-hover,var(--bt-hover,rgba(127,127,127,.12)));
+  --klp-active:var(--dsw-alias-interactive-bg-active,var(--bt-active,rgba(127,127,127,.18)));
+  --klp-accent:var(--dsw-alias-state-business-primary,var(--bt-accent,#4d6bfe));
+  --klp-ok:var(--dsw-alias-state-success-primary,var(--bt-green,#22c55e));
+  --klp-warn:var(--dsw-alias-state-warn-primary,var(--bt-warn,#f59e0b));
+  --klp-bad:var(--dsw-alias-state-error-primary,var(--bt-danger,#ec1313));
+  --klp-tag:var(--bt-tag-bg,rgba(127,127,127,.10));
+  --klp-tag-ink:var(--bt-tag-ink,var(--klp-ink2));
+  --klp-font:var(--bt-font,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));
+  --klp-mono:var(--bt-mono,var(--dsh-font-family-code-default,ui-monospace,Menlo,Consolas,"PingFang SC",monospace));
+  --klp-r1:var(--dsw-radius-xs,4px);
+  --klp-r2:var(--dsw-radius-sm,8px);
+  --klp-r3:var(--dsw-radius-md,12px);
+  --klp-r4:var(--dsw-radius-xl,16px);
+  --klp-shadow:var(--bt-card-shadow,var(--dsw-elevation-panel,0 1px 2px rgba(0,0,0,.04)));
+  display:flex;flex-direction:column;gap:12px;
+  font-family:var(--klp-font);font-size:13px;line-height:20px;color:var(--klp-ink);
+  -webkit-font-smoothing:antialiased
+}
+.klp *,.klp *::before,.klp *::after{box-sizing:border-box}
+.klp-head{display:flex;flex-direction:column;gap:4px;min-width:0}
+.klp-title{margin:0;font-size:18px;line-height:26px;font-weight:600;letter-spacing:-.01em;color:var(--klp-ink)}
+.klp-sub{margin:0;font-size:13px;line-height:20px;color:var(--klp-ink3)}
+.klp-band{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.klp-grow{flex:1;min-width:0}
+.klp-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;background:var(--klp-tag);color:var(--klp-tag-ink);font-size:12px;line-height:18px;white-space:nowrap;max-width:100%}
+.klp-chip.klp-code{font-family:var(--klp-mono);font-size:11.5px;letter-spacing:0}
+.klp-chip.klp-ok{color:var(--klp-ok)}
+.klp-chip.klp-warn{color:var(--klp-warn)}
+.klp-chip.klp-bad{color:var(--klp-bad)}
+.klp-dot{flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
+.klp-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 10px;border:1px solid var(--klp-line);border-radius:999px;background:transparent;color:var(--klp-ink2);font-family:inherit;font-size:12px;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease,opacity .12s ease}
+.klp-btn:hover:not(:disabled){background:var(--klp-hover);color:var(--klp-ink)}
+.klp-btn:active:not(:disabled){background:var(--klp-active)}
+.klp-btn:focus-visible{outline:2px solid var(--klp-accent);outline-offset:1px}
+.klp-btn:disabled{opacity:.4;cursor:not-allowed}
+.klp-btn.klp-icon{width:26px;padding:0}
+.klp-btn.klp-solid{background:var(--dsw-alias-button-primary-fill,var(--bt-ink,#141414));color:var(--klp-on);border-color:transparent;font-weight:500}
+.klp-btn.klp-solid:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover,var(--bt-ink-2,#43454a));color:var(--klp-on)}
+.klp-btn.klp-danger:hover:not(:disabled){color:var(--klp-bad);border-color:var(--klp-bad);background:transparent}
+.klp-btn.klp-solid.klp-danger{background:var(--klp-bad);color:var(--klp-on);border-color:transparent}
+.klp-btn.klp-solid.klp-danger:hover:not(:disabled){background:var(--klp-bad);color:var(--klp-on);opacity:.88}
+.klp-note{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-ink3)}
+.klp-err{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-bad)}
+.klp-card{border:.5px solid var(--klp-stroke);border-radius:var(--klp-r4);background:var(--klp-card);box-shadow:var(--klp-shadow);overflow:hidden}
+.klp-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 14px;min-width:0}
+.klp-card-head.klp-has-body{border-bottom:.5px solid var(--klp-line-weak)}
+/* 卡片头右侧那组操作：自己一行、靠右，挤的时候整组换行。 */
+.klp-head-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+.klp-name{flex:none;height:26px;min-width:110px;max-width:240px;padding:0 8px;border:1px solid transparent;border-radius:var(--klp-r2);background:transparent;color:var(--klp-ink);font-family:inherit;font-size:14px;font-weight:600;outline:none;transition:background-color .12s ease,border-color .12s ease}
+.klp-name:hover{border-color:var(--klp-line)}
+.klp-name:focus{border-color:var(--klp-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--klp-accent) 22%,transparent)}
+.klp-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.klp-table{width:100%;min-width:600px;border-collapse:collapse;font-size:12.5px;table-layout:fixed}
+/* 列宽用 class 而不是行内 style：窄屏媒体查询才能覆盖它。 */
+.klp-col-rank{width:26px}
+.klp-col-who{width:34%}
+.klp-col-ops{width:186px}
+.klp-th{text-align:left;font-weight:500;color:var(--klp-ink3);font-size:11.5px;letter-spacing:.02em;padding:7px 10px;border-bottom:.5px solid var(--klp-line-weak);white-space:nowrap}
+.klp-th-ops{text-align:right}
+.klp-td{padding:8px 10px;border-bottom:.5px solid var(--klp-line-weak);vertical-align:top}
+.klp-rank{padding-top:11px}
+.klp-ops{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+.klp-table tbody tr:last-child .klp-td{border-bottom:0}
+.klp-table tbody tr:hover{background:var(--klp-hover)}
+/* 拖动排序：整行 / 整张卡按住就能拖。落点在目标上半区=插到它前面，下半区=插到它后面。 */
+.klp-table tbody tr{cursor:grab}
+.klp-table tbody tr.klp-dragging{opacity:.4}
+.klp-table tbody tr.klp-drop-before .klp-td{box-shadow:inset 0 2px 0 var(--klp-accent)}
+.klp-table tbody tr.klp-drop-after .klp-td{box-shadow:inset 0 -2px 0 var(--klp-accent)}
+.klp-card{cursor:grab}
+.klp-card.klp-dragging{opacity:.5}
+.klp-card.klp-drop-before{box-shadow:inset 0 3px 0 var(--klp-accent)}
+.klp-card.klp-drop-after{box-shadow:inset 0 -3px 0 var(--klp-accent)}
+.klp-mono{font-family:var(--klp-mono);font-size:11.5px;line-height:16px;color:var(--klp-ink3);word-break:break-word}
+.klp-cell{font-size:13px;line-height:19px;color:var(--klp-ink);word-break:break-word;overflow-wrap:anywhere}
+/* 长内容截断成两行，鼠标悬停看全文；不靠拉宽表格换可读性。 */
+.klp-clip{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;overflow-wrap:anywhere}
+.klp-clip-1{-webkit-line-clamp:1}
+.klp-status{font-size:12.5px;line-height:18px}
+.klp-tone-ok{color:var(--klp-ok)}
+.klp-tone-warn{color:var(--klp-warn)}
+.klp-tone-bad{color:var(--klp-bad)}
+.klp-tone-dim{color:var(--klp-ink3)}
+.klp-tone-accent{color:var(--klp-accent)}
+.klp-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.klp-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 14px;border-top:.5px solid var(--klp-line-weak);min-width:0}
+.klp-select{flex:none;height:26px;padding:0 6px;border:1px solid var(--klp-line);border-radius:var(--klp-r2);background:var(--klp-card);color:var(--klp-ink);font-family:inherit;font-size:12px;max-width:180px;outline:none;cursor:pointer}
+.klp-select:focus-visible{border-color:var(--klp-accent)}
+.klp-input{flex:none;height:26px;padding:0 8px;border:1px solid var(--klp-line);border-radius:var(--klp-r2);background:var(--klp-card);color:var(--klp-ink);font-family:var(--klp-mono);font-size:12px;outline:none;min-width:0}
+.klp-input:focus-visible{border-color:var(--klp-accent)}
+.klp-shell{display:flex;flex-direction:column;gap:12px;padding-left:12px;border-left:2px solid var(--klp-line-weak);min-width:0}
+.klp-shell-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.klp-shell-title{font-size:13px;line-height:19px;font-weight:600;color:var(--klp-ink)}
+.klp-empty{padding:28px 14px;text-align:center;color:var(--klp-ink3);font-size:13px;line-height:20px}
+.klp-acts{display:flex;align-items:center;gap:4px;justify-content:flex-end;flex-wrap:nowrap}
+.klp-scrim{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(0,0,0,.35)}
+.klp-modal{width:min(420px,100%);max-height:calc(100vh - 40px);overflow:auto;display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--klp-stroke);border-radius:var(--klp-r4);background:var(--dsw-alias-bg-layer-1,var(--bt-card,#fff));box-shadow:var(--klp-shadow);font-family:var(--klp-font);color:var(--klp-ink)}
+.klp-modal-title{margin:0;font-size:15px;line-height:22px;font-weight:600;color:var(--klp-ink)}
+.klp-modal-body{margin:0;font-size:13px;line-height:20px;color:var(--klp-ink2)}
+.klp-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+/* 设置页里给的宽度常常只有 600～700：这时不能让横向滚动把操作列推到看不见。
+   做法是让操作列那几个按钮自己在原地变窄（少一点内边距、字号小半档），
+   一排五颗仍然放得下，不改结构、也不折成好几行。 */
+@media (max-width:780px){
+  .klp-table{min-width:0}
+  .klp-col-who{width:30%}
+  .klp-col-ops{width:172px}
+  .klp-ops .klp-btn{padding:0 7px;font-size:11.5px}
+  .klp-ops .klp-btn.klp-icon{width:24px;padding:0}
+  .klp-acts{gap:3px}
+}
+@media (max-width:560px){
+  .klp-title{font-size:16px;line-height:24px}
+  .klp-card-head{padding:10px 12px;gap:6px}
+  .klp-foot{padding:10px 12px}
+  .klp-name{max-width:150px}
+  .klp-th,.klp-td{padding:7px 8px}
+  /* 再窄就不硬挤：表格保底宽度 + 横向滚动，比把按钮折成三行更好读。 */
+  .klp-table{min-width:560px}
+  .klp-col-ops{width:186px}
+  .klp-ops .klp-btn{padding:0 10px;font-size:12px}
+  .klp-ops .klp-btn.klp-icon{width:26px;padding:0}
+  .klp-acts{gap:4px}
+}
+`
 
     function btn(label, onClick, opts) {
       const o = opts || {}
-      return h('button', {
+      const className = ['klp-btn']
+      if (o.icon === true) className.push('klp-icon')
+      if (o.solid === true) className.push('klp-solid')
+      if (o.danger === true) className.push('klp-danger')
+      const props = {
         type: 'button',
+        className: className.join(' '),
         title: o.title,
         disabled: o.disabled === true,
         onClick: o.disabled === true ? undefined : onClick,
-        style: {
-          fontSize: 12, color: 'inherit', background: 'transparent',
-          border: `1px solid ${o.danger === true ? 'rgba(229,83,75,.55)' : LINE}`,
-          borderRadius: 6, padding: '2px 8px',
-          cursor: o.disabled === true ? 'not-allowed' : 'pointer',
-          opacity: o.disabled === true ? 0.4 : 1,
-        },
-      }, label)
+      }
+      if (o.expanded !== undefined) props['aria-expanded'] = o.expanded
+      return h('button', props, label)
     }
 
-    function sel(value, options, onChange, width) {
+    function sel(value, options, onChange, width, label) {
       return h('select', {
+        className: 'klp-select',
         value,
+        'aria-label': label,
         onChange: event => onChange(event.target.value),
-        style: {
-          fontSize: 12, color: 'inherit', background: 'transparent',
-          border: `1px solid ${LINE}`, borderRadius: 6, padding: '2px 6px',
-          maxWidth: width || 170,
-        },
-      }, options.map(item => h('option', { key: item.value, value: item.value, style: { color: '#111' } }, item.label)))
+        style: width === undefined ? undefined : { maxWidth: width },
+      }, options.map(item => h('option', { key: item.value, value: item.value }, item.label)))
     }
 
     async function request(path, body) {
@@ -79,13 +195,72 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    /**
+     * 冷却剩余时间：按天 / 小时 / 分三档写，能省的字全省。
+     * 7 天整 → 「7 天」；5 小时 23 分 → 「5 小时 23 分」；40 分 → 「40 分」；
+     * 不到 1 分才写秒（这时候秒在跳，写秒才有意义）。
+     */
     function fmtLeft(seconds) {
       if (seconds === undefined || seconds === null) return ''
-      const hours = Math.floor(seconds / 3600)
-      const minutes = Math.floor((seconds % 3600) / 60)
-      if (hours > 0) return `${hours} 小时 ${minutes} 分`
+      const total = Math.max(0, Math.floor(seconds))
+      const days = Math.floor(total / 86400)
+      const hours = Math.floor((total % 86400) / 3600)
+      const minutes = Math.floor((total % 3600) / 60)
+      if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`
+      if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`
       if (minutes > 0) return `${minutes} 分`
-      return `${seconds} 秒`
+      return `${total} 秒`
+    }
+
+    /**
+     * 一个成员的用量摘要。正文只留三样：消耗 token、缓存命中率、首字延迟；
+     * 入/出明细和吐字速度放进悬停提示 —— 窄屏下状态列只有一百多像素，正文塞满了
+     * 会折行压到操作按钮上。全都没有就返回空串，宁可这行空着，也不写一串 0 骗人。
+     */
+    function usageFigures(member) {
+      const usage = member.usage
+      if (usage === undefined || usage === null) return null
+      const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+      const input = num(usage.input)
+      const cacheRead = num(usage.cacheRead)
+      const cacheWrite = num(usage.cacheWrite)
+      const output = num(usage.output)
+      const promptTokens = input + cacheRead + cacheWrite
+      const decodeMs = num(usage.decodeMs)
+      const decodeTokens = num(usage.decodeTokens)
+      return {
+        promptTokens,
+        output,
+        total: promptTokens + output,
+        // 缓存命中率 = 命中缓存的输入 / 全部输入。
+        rate: promptTokens > 0 ? cacheRead / promptTokens * 100 : 0,
+        firstChunkMs: num(usage.firstChunkMs),
+        speed: decodeMs > 0 && decodeTokens > 0 ? decodeTokens / (decodeMs / 1000) : 0,
+      }
+    }
+
+    /** 四舍五入到一位小数：0.4% 不能被抹成 0%，看着像没命中。 */
+    const roundPct = value => (value >= 10 ? Math.round(value) : Math.round(value * 10) / 10)
+
+    /** 正文：消耗多少 token · 缓存命中率 · 首字延迟。 */
+    function usageText(member) {
+      const figures = usageFigures(member)
+      if (figures === null) return ''
+      const parts = []
+      if (figures.total > 0) parts.push(`消耗 ${fmtTokens(figures.total)}`)
+      if (figures.promptTokens > 0) parts.push(`缓存 ${roundPct(figures.rate)}%`)
+      if (figures.firstChunkMs > 0) parts.push(`首字 ${(figures.firstChunkMs / 1000).toFixed(1)}s`)
+      return parts.join(' · ')
+    }
+
+    /** 悬停明细：输入/输出分开写（光看总数分不出是上下文长还是回答长）、吐字速度。 */
+    function usageDetail(member) {
+      const figures = usageFigures(member)
+      if (figures === null) return ''
+      const parts = []
+      if (figures.total > 0) parts.push(`入 ${fmtTokens(figures.promptTokens)} / 出 ${fmtTokens(figures.output)}`)
+      if (figures.speed > 0) parts.push(`${roundPct(figures.speed)} tok/s`)
+      return parts.join(' · ')
     }
 
     /** 1048576 → 1M；8192 → 8K。 */
@@ -96,8 +271,89 @@ window.__ModuleLoader__.load({
       return String(value)
     }
 
-    /** 一个成员的容量摘要：上下文 / 最大输出 / 输入类型；读不到就返回空串。 */
-    function capacityText(member) {
+    /**
+     * 拖动排序的通用零件。原生 HTML5 拖拽，不引第三方库。
+     * 每次拖动只记一个全局的"正在拖谁"（dragState），落点按鼠标在目标的上半/下半
+     * 决定插到前面还是后面，松手时调一次 move-to 接口 —— 比连点上/下移稳，
+     * 中途刷新或者一次跨好几位都不会错位。
+     */
+    let dragState = null
+
+    function dragSide(event, node) {
+      const rect = node.getBoundingClientRect()
+      return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+    }
+
+    /** 「把 keys 里的 from 挪到 to 前/后」→ 目标序号（已按抽走 from 之后的顺序算）。 */
+    function indexAfterMove(keys, from, to, side) {
+      const rest = keys.filter(key => key !== from)
+      const at = rest.indexOf(to)
+      if (at < 0) return -1
+      return side === 'before' ? at : at + 1
+    }
+
+    /**
+     * 生成可拖节点的 props。kind 区分「拖成员」和「拖号池」，跨种类不接；
+     * skip 是"从这里面起手不算拖我自己"的选择器（池卡里套着成员表）。
+     * mark 由调用方给（React state），用来画落点那条线。
+     */
+    function dragProps(options) {
+      const key = String(options.key)
+      return {
+        draggable: true,
+        onDragStart: (event) => {
+          if (event.target.closest('input,select,button,a,textarea')) {
+            event.preventDefault()
+            return
+          }
+          if (options.skip !== undefined && event.target.closest(options.skip)) {
+            event.preventDefault()
+            return
+          }
+          event.stopPropagation()
+          dragState = { kind: options.kind, key }
+          options.onDragging(true)
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'move'
+            // Firefox 不写一次数据就不会真的开始拖。
+            try { event.dataTransfer.setData('text/plain', key) } catch {}
+          }
+        },
+        onDragEnd: () => {
+          options.onDragging(false)
+          options.onMark(null)
+          dragState = null
+        },
+        onDragOver: (event) => {
+          if (dragState === null || dragState.kind !== options.kind || dragState.key === key) return
+          event.preventDefault()
+          event.stopPropagation()
+          if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+          const side = dragSide(event, event.currentTarget)
+          if (options.mark !== side) options.onMark(side)
+        },
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          options.onMark(null)
+        },
+        onDrop: async (event) => {
+          if (dragState === null || dragState.kind !== options.kind || dragState.key === key) return
+          event.preventDefault()
+          event.stopPropagation()
+          const from = dragState.key
+          const side = dragSide(event, event.currentTarget)
+          options.onMark(null)
+          dragState = null
+          try {
+            await options.onDrop(from, key, side)
+          } catch (error) {
+            options.onError?.(error.message)
+          }
+        },
+      }
+    }
+
+    /** 一个成员的容量摘要：上下文 / 最大输出 / 输入类型；读不到就返回空串。 */    function capacityText(member) {
       const capacity = member.capacity
       if (capacity === undefined) return ''
       if (capacity.unknown === true) return '容量：读不到'
@@ -112,26 +368,29 @@ window.__ModuleLoader__.load({
       return parts.length === 0 ? '容量：未声明' : parts.join(' · ')
     }
 
-    /** 手动检测结论一行：检测中蓝、通过绿、未恢复红；没探过返回 null。 */
-    function probeText(member) {
-      const probe = member.probe
-      if (!probe) return null
-      const when = new Date(probe.at).toLocaleTimeString()
-      let color = '#58a6ff'
-      let text = '检测中…'
-      if (probe.status === 'ok') {
-        color = '#3fb950'
-        text = `检测通过 · ${when} · ${(probe.elapsedMs / 1000).toFixed(1)}s`
-        if (probe.sample) text += ` · 回“${probe.sample}”`
-      } else if (probe.status === 'fail' || probe.status === 'error') {
-        color = '#e5534b'
-        const reason = probe.message || probe.code || probe.kind || ''
-        text = `检测未恢复 · ${when}${reason ? ` · ${reason.slice(0, 60)}` : ''}`
-      }
-      return h('div', {
-        style: Object.assign({}, S.mono, { color, whiteSpace: 'normal' }),
-        title: probe.message || text,
-      }, text)
+    /**
+     * 把冷却原因翻成一句人话。上游给的是裸状态码 + JSON 报错体，
+     * 直接摆进表格谁都读不懂；认得的翻中文，认不得的原样留原始码。
+     */
+    const REASONS = {
+      quota: '额度用尽',
+      ratelimit: '触发限流',
+      auth: '鉴权失败',
+      network: '连不上',
+      timeout: '超时',
+      server: '上游报错',
+      transient: '临时故障',
+      model: '模型不可用',
+      unknown: '原因未明',
+    }
+    /** 一句人话的原因；认不得的退回原始码，再认不得就空串。 */
+    function reasonText(member) {
+      const kind = typeof member.lastKind === 'string' ? member.lastKind.toLowerCase().replace(/[^a-z]/g, '') : ''
+      const code = member.lastCode === undefined || member.lastCode === null ? '' : String(member.lastCode)
+      const label = REASONS[kind]
+      if (label !== undefined) return label
+      if (code !== '' && code !== 'undefined') return code
+      return kind
     }
 
     /** 池名输入框：独立持有草稿，回车/失焦才提交。 */
@@ -139,8 +398,10 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState(props.value)
       React.useEffect(() => { setDraft(props.value) }, [props.value])
       return h('input', {
-        style: S.name,
+        className: 'klp-name',
+        type: 'text',
         value: draft,
+        title: '点一下就能改名，回车保存、Esc 放弃',
         onChange: event => setDraft(event.target.value),
         onBlur: () => {
           const next = draft.trim()
@@ -172,18 +433,20 @@ window.__ModuleLoader__.load({
           label: item.name !== undefined && item.name !== item.route ? `${item.name}（${item.route}）` : item.route,
         })))
       const modelOptions = [{ value: '', label: models.length === 0 ? '（手动填模型名）' : '选模型…' }]
-        .concat(models.map(model => ({ value: model.id, label: model.id })))
+        .concat(models.map(item => ({ value: item.id, label: item.id })))
 
-      return h('div', { style: Object.assign({}, S.row, { marginTop: 8 }) },
-        h('span', { style: S.sub }, '加成员：'),
-        sel(provider, providerOptions, setProvider),
-        sel(model, modelOptions, setModel),
+      return h('div', { className: 'klp-row', style: { marginTop: 2 } },
+        h('span', { className: 'klp-note' }, '加成员：'),
+        sel(provider, providerOptions, setProvider, 170, '选服务商'),
+        sel(model, modelOptions, setModel, 170, '选模型'),
         model === '' && models.length === 0
           ? h('input', {
+            className: 'klp-input',
             placeholder: '模型名',
+            'aria-label': '模型名',
             value: manual,
             onChange: event => setManual(event.target.value),
-            style: Object.assign({}, S.mono, { border: `1px solid ${LINE}`, borderRadius: 6, padding: '2px 6px', width: 150 }),
+            style: { width: 150 },
           })
           : null,
         btn('添加', () => props.onAdd({ provider, model: model || manual.trim() }), {
@@ -196,10 +459,12 @@ window.__ModuleLoader__.load({
     function ModelEditor(props) {
       const [draft, setDraft] = React.useState(props.value)
       React.useEffect(() => { setDraft(props.value) }, [props.value])
-      return h('span', { style: S.row },
-        h('span', { style: S.sub }, '对外模型：'),
+      return h('span', { className: 'klp-row' },
+        h('span', { className: 'klp-note' }, '对外模型：'),
         h('input', {
-          style: Object.assign({}, S.mono, { border: `1px solid ${LINE}`, borderRadius: 6, padding: '2px 6px', width: 190 }),
+          className: 'klp-input',
+          'aria-label': '对外模型编号',
+          title: '池对外只暴露这一个模型编号；改了它，原来指向旧号的会话要重新选一次',
           value: draft,
           onChange: event => setDraft(event.target.value),
           onKeyDown: (event) => { if (event.key === 'Enter') props.onSave(draft.trim()) },
@@ -214,6 +479,11 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       // 本地点了检测、还没等下一次 state 刷新回来的成员 label，用来即时显示“检测中”。
       const [probing, setProbing] = React.useState({})
+      // 拖动状态：dragging 是正在拖的那一个（成员 label 或 'card'），
+      // rowMark / cardMark 是落点提示（哪个、落它前面还是后面）。
+      const [dragging, setDragging] = React.useState(null)
+      const [rowMark, setRowMark] = React.useState({ key: null, side: null })
+      const [cardMark, setCardMark] = React.useState(null)
       const probeOne = (label) => props.run(async () => {
         setProbing(prev => Object.assign({}, prev, { [label]: true }))
         try {
@@ -237,66 +507,111 @@ window.__ModuleLoader__.load({
       if (dead > 0) summary.push(`${dead} 已删除`)
       if (cooling > 0 && pool.nextRecoverySeconds) summary.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
-      const head = h('div', { style: S.row },
-        btn(open ? '▾' : '▸', () => setOpen(!open), { title: open ? '收起' : '展开成员' }),
+      const head = h('div', { className: `klp-card-head${open ? ' klp-has-body' : ''}` },
+        btn(open ? '▾' : '▸', () => setOpen(!open), {
+          title: open ? '收起' : '展开成员',
+          icon: true,
+          expanded: open,
+        }),
         h(NameInput, { value: pool.displayName, onSave: save }),
-        h('span', { style: S.badge }, pool.registered ? '在模型选择器里' : '未挂上'),
-        h('span', { style: S.mono }, pool.route),
-        h('span', { style: S.mono, title: '池对外只暴露这一个模型编号；前端不用换' }, pool.model),
+        h('span', { className: `klp-chip${pool.registered ? ' klp-ok' : ' klp-warn'}` },
+          h('span', { className: 'klp-dot' }),
+          pool.registered ? '在模型选择器里' : '未挂上'),
+        h('span', { className: 'klp-chip klp-code' }, pool.route),
+        h('span', {
+          className: 'klp-chip klp-code',
+          title: '池对外只暴露这一个模型编号；前端不用换',
+        }, pool.model),
         pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
           ? h('span', {
-            style: S.badge,
+            className: 'klp-chip',
             title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
           }, `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`)
           : null,
-        h('span', { style: Object.assign({}, S.badge, dead > 0 ? { borderColor: 'rgba(229,83,75,.55)' } : {}) }, summary.join(' · ')),
-        h('span', { style: S.grow }),
+        h('span', { className: `klp-chip${dead > 0 ? ' klp-bad' : ''}` }, summary.join(' · ')),
+        h('span', { className: 'klp-grow' }),
+        // 右侧这组操作自己成一行：卡片头挤的时候整组换行，不会把左边胶囊压扁。
+        h('div', { className: 'klp-head-acts' },
         btn('复制', () => props.run(() => request('/api/pool/create', { from: pool.route })), {
           title: '复制这个号池的全部成员和顺序，得到一个完全独立的新池',
         }),
         btn(pool.shareCooldown ? '冷却：共享' : '冷却：独立', () => props.run(() => (
           request('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
         )), { title: '独立 = 冷却只记在这个池；共享 = 与同样开了共享的池共用一份账' }),
-        btn('↑', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: -1 })), { disabled: props.index === 0 }),
-        btn('↓', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: 1 })), { disabled: props.index === props.total - 1 }),
-        btn('清冷却', () => props.run(() => request('/api/reset', { route: pool.route }))),
-        btn('删除', () => {
-          if (confirm(`删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`)) {
-            props.run(() => request('/api/pool/delete', { route: pool.route }))
-          }
-        }, { disabled: props.total <= 1, danger: true }),
+        btn('↑', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: -1 })), {
+          disabled: props.index === 0, icon: true, title: '整体上移',
+        }),
+        btn('↓', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: 1 })), {
+          disabled: props.index === props.total - 1, icon: true, title: '整体下移',
+        }),
+        btn('清冷却', () => props.run(() => request('/api/reset', { route: pool.route })), {
+          title: '把这个池里所有成员立刻放回调度',
+        }),
+        btn('删除', async () => {
+          const yes = await props.ask({
+            kind: 'confirm',
+            title: '删除号池',
+            body: `删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`,
+            confirmLabel: '删除',
+            danger: true,
+          })
+          if (yes === true) props.run(() => request('/api/pool/delete', { route: pool.route }))
+        }, { disabled: props.total <= 1, danger: true, title: props.total <= 1 ? '至少要留一个号池' : '删掉这个号池' }),
+        ),
       )
+
+      // 拖整张卡 = 挪整个号池。从成员表里起手的不算（那是拖成员）。
+      // 放在收起/展开分支之前算：两种形态都得能拖。
+      const cardDrag = dragProps({
+        kind: `pool:${pool.shell ?? pool.route}`,
+        key: pool.route,
+        skip: 'table',
+        mark: cardMark,
+        onMark: setCardMark,
+        onDragging: (on) => setDragging(on ? 'card' : null),
+        onDrop: async (from, to, side) => {
+          const toIndex = indexAfterMove(props.routeOrder || [], from, to, side)
+          if (toIndex < 0) return
+          await props.run(() => request('/api/pool/move-to', { route: from, to: toIndex }))
+        },
+      })
+      const cardClass = [
+        'klp-card',
+        dragging === 'card' ? 'klp-dragging' : '',
+        cardMark === null ? '' : `klp-drop-${cardMark}`,
+      ].filter(name => name !== '').join(' ')
 
       if (!open) {
         // 收起时把失效成员直接写出来，否则用户永远不知道池子里还挂着已删除的服务商。
-        return h('div', { style: S.card }, head,
+        return h('div', Object.assign({ className: cardClass }, cardDrag), head,
           dead > 0
-            ? h('p', { style: Object.assign({}, S.err, { margin: '6px 0 0' }) },
-              `${dead} 个成员指向已经被删掉的服务商，轮转时不会用它们。展开后可一键清理。`)
+            ? h('div', { className: 'klp-foot', style: { borderTop: 0, paddingTop: 0 } },
+              h('p', { className: 'klp-err' },
+                `${dead} 个成员指向已经被删掉的服务商，轮转时不会用它们。展开后可一键清理。`))
             : null,
         )
       }
 
       const rows = pool.members.map((member, index) => {
         const status = member.available === false
-          ? h('span', { style: { color: '#e5534b' } }, '服务商已删除')
+          ? h('span', { className: 'klp-status klp-tone-bad' }, '服务商已删除')
           : member.enabled === false
-            ? h('span', { style: { color: DIM } }, '已停用')
+            ? h('span', { className: 'klp-status klp-tone-dim' }, '已停用')
             : member.cooling
-              ? h('span', { style: { color: '#d29922' } }, `冷却 ${fmtLeft(member.coolingSecondsLeft)}${member.lastKind ? ` · ${member.lastKind}` : ''}`)
-              : h('span', { style: { color: '#3fb950' } }, '可用')
+              ? h('span', { className: 'klp-status klp-tone-warn' }, `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText(member) === '' ? '' : ` · ${reasonText(member)}`}`)
+              : h('span', { className: 'klp-status klp-tone-ok' }, '可用')
 
-        const stats = [
-          `成功 ${member.okCount}`,
-          member.failCount > 0 ? `失败 ${member.failCount}` : '',
-          member.lastOkAt ? `上次成功 ${new Date(member.lastOkAt).toLocaleTimeString()}` : '',
-        ].filter(part => part !== '').join(' · ')
+        // 统计只留用户真正会看的三样：冷却（已在状态那一行）、消耗 token、
+        // 延迟与缓存率。入出明细、吐字速度和成功/失败次数都塞进悬停提示。
+        const usage = usageText(member)
+        const usageTip = [usageDetail(member), `${member.okCount} 次成功 · ${member.failCount} 次失败`]
+          .filter(text => text !== '').join('\n')
 
         // 这个成员声明了哪些思考档位；没声明就显示 —，别给一个选了会失败的框。
         const efforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
         const effortCell = efforts.length === 0
           ? h('span', {
-            style: S.mono,
+            className: 'klp-mono',
             title: '这个服务商没声明思考档位：它照常参与轮转，但会话里选了档位也不会把档位字段发给它，走它自己的默认思考强度（不会被上游以"不支持该档位"打回）',
           }, '—')
           : sel(
@@ -306,66 +621,97 @@ window.__ModuleLoader__.load({
               route: pool.route, label: member.label, reasoningEffort: value,
             })),
             92,
+            `${member.label} 的思考档位`,
           )
 
-        return h('tr', { key: member.label },
-          h('td', { style: Object.assign({}, S.td, { color: DIM, width: 26 }) }, String(index + 1)),
-          h('td', { style: S.td },
-            h('div', {}, member.label),
-            h('div', { style: Object.assign({}, S.mono, { whiteSpace: 'normal' }) }, capacityText(member)),
+        // 拖这一行 = 拖这个成员；只在同一个池内部换位。
+        const rowDrag = dragProps({
+          kind: `member:${pool.route}`,
+          key: member.label,
+          mark: rowMark.key === member.label ? rowMark.side : null,
+          onMark: (side) => setRowMark(side === null ? { key: null, side: null } : { key: member.label, side }),
+          onDragging: (on) => setDragging(on ? member.label : null),
+          onDrop: async (from, to, side) => {
+            const toIndex = indexAfterMove(pool.members.map(item => item.label), from, to, side)
+            if (toIndex < 0) return
+            await props.run(() => request('/api/member/move-to', {
+              route: pool.route, label: from, to: toIndex,
+            }))
+          },
+        })
+        const rowClass = [
+          dragging === member.label ? 'klp-dragging' : '',
+          rowMark.key === member.label && rowMark.side !== null ? `klp-drop-${rowMark.side}` : '',
+        ].filter(name => name !== '').join(' ')
+
+        return h('tr', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag),
+          h('td', { className: 'klp-td klp-mono klp-rank' }, String(index + 1)),
+          // 成员、容量、服务商、模型合成一格：都是「这个号是谁」，分三列会把每列
+          // 挤到只剩几个字宽。合成一格后给足宽度，长名字两行截断、悬停看全文。
+          h('td', { className: 'klp-td' },
+            h('div', { className: 'klp-cell klp-clip', title: member.label }, member.label),
+            h('div', { className: 'klp-mono klp-clip', title: capacityText(member) }, capacityText(member)),
+            h('div', { className: 'klp-mono klp-clip', title: `${member.provider} / ${member.model}` },
+              `${member.provider} / ${member.model}`),
           ),
-          h('td', { style: S.td },
-            h('div', { style: S.mono }, member.provider),
-            h('div', { style: Object.assign({}, S.mono, { opacity: .75 }) }, member.model),
-          ),
-          h('td', { style: S.td }, effortCell),
-          h('td', { style: S.td },
+          h('td', { className: 'klp-td' },
             h('div', {}, status),
-            h('div', { style: Object.assign({}, S.mono, { whiteSpace: 'normal' }) }, stats),
+            usage === ''
+              ? null
+              : h('div', { className: 'klp-mono klp-clip', title: usageTip }, usage),
+            // 原始报错留一行（悬停看全文）：翻成「额度用尽」之后，排查时还得看得到
+            // 上游到底回了哪个码。
             member.cooling && member.lastMessage
-              ? h('div', { style: Object.assign({}, S.mono, { whiteSpace: 'normal', opacity: .75 }) }, member.lastMessage.slice(0, 80))
+              ? h('div', {
+                className: 'klp-mono klp-clip klp-clip-1',
+                title: member.lastMessage,
+              }, member.lastMessage.replace(/\s+/g, ' '))
               : null,
-            probing[member.label]
-              ? h('div', { style: Object.assign({}, S.mono, { color: '#58a6ff' }) }, '检测中…')
-              : probeText(member),
           ),
-          h('td', { style: Object.assign({}, S.td, { textAlign: 'right', whiteSpace: 'nowrap' }) },
-            btn('↑', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: -1 })), { disabled: index === 0 }),
-            ' ',
-            btn('↓', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: 1 })), { disabled: index === pool.members.length - 1 }),
-            ' ',
-            btn(probing[member.label] ? '检测中' : '检测', () => probeOne(member.label), {
-              disabled: probing[member.label] === true,
-              title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
-            }),
-            ' ',
-            btn(member.enabled === false ? '启用' : '停用', () => props.run(() => (
-              request('/api/member/toggle', { route: pool.route, label: member.label, enabled: member.enabled === false })
-            ))),
-            ' ',
-            btn('移除', () => props.run(() => request('/api/member/remove', { route: pool.route, label: member.label })), {
-              disabled: pool.members.length <= 1, danger: true,
-            }),
+          h('td', { className: 'klp-td klp-ops' }, effortCell,
+            h('div', { className: 'klp-acts' },
+              btn('↑', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: -1 })), {
+                disabled: index === 0, icon: true, title: '往前排（先试它）',
+              }),
+              btn('↓', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: 1 })), {
+                disabled: index === pool.members.length - 1, icon: true, title: '往后排',
+              }),
+              btn(probing[member.label] ? '检测中' : '检测', () => probeOne(member.label), {
+                disabled: probing[member.label] === true,
+                title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
+              }),
+              btn(member.enabled === false ? '启用' : '停用', () => props.run(() => (
+                request('/api/member/toggle', { route: pool.route, label: member.label, enabled: member.enabled === false })
+              )), { title: member.enabled === false ? '放回轮转' : '暂时不让它参与轮转，冷却和统计都保留' }),
+              btn('移除', () => props.run(() => request('/api/member/remove', { route: pool.route, label: member.label })), {
+                disabled: pool.members.length <= 1, danger: true, title: '从池里去掉（不影响服务商配置）',
+              }),
+            ),
           ),
         )
       })
 
-      const table = h('table', { style: S.table },
+      const table = h('table', { className: 'klp-table' },
+        // 固定列宽，只留两列弹性：给名字和状态各一半，操作列按 5 个按钮算死宽度。
+        h('colgroup', {},
+          h('col', { className: 'klp-col-rank' }),
+          h('col', { className: 'klp-col-who' }),
+          h('col', {}),
+          h('col', { className: 'klp-col-ops' }),
+        ),
         h('thead', {}, h('tr', {},
-          h('th', { style: S.th }, '序'),
-          h('th', { style: S.th }, '成员 / 容量'),
-          h('th', { style: S.th }, '服务商 / 模型'),
-          h('th', { style: S.th }, '思考'),
-          h('th', { style: S.th }, '状态 / 统计'),
-          h('th', { style: S.th }, ''),
+          h('th', { className: 'klp-th', scope: 'col' }, '序'),
+          h('th', { className: 'klp-th', scope: 'col' }, '成员 / 容量 / 服务商'),
+          h('th', { className: 'klp-th', scope: 'col' }, '状态 / 统计'),
+          h('th', { className: 'klp-th klp-th-ops', scope: 'col' }, '思考 / 操作'),
         )),
         h('tbody', {}, rows),
       )
 
-      return h('div', { style: S.card },
+      return h('div', Object.assign({ className: cardClass }, cardDrag),
         head,
-        table,
-        h('div', { style: Object.assign({}, S.row, { marginTop: 8 }) },
+        h('div', { className: 'klp-scroll' }, table),
+        h('div', { className: 'klp-foot' },
           h(AddMember, {
             candidates: props.candidates,
             onAdd: (member) => {
@@ -373,13 +719,15 @@ window.__ModuleLoader__.load({
               props.run(() => request('/api/member/add', { route: pool.route, provider: member.provider, model: member.model }))
             },
           }),
-          h('span', { style: S.grow }),
+          h('span', { className: 'klp-grow' }),
           h(ModelEditor, {
             value: pool.model,
             onSave: (model) => props.run(() => request('/api/pool/model', { route: pool.route, model })),
           }),
           dead > 0
-            ? btn(`清理 ${dead} 个失效成员`, () => props.run(() => request('/api/pool/prune', { route: pool.route })), { danger: true })
+            ? btn(`清理 ${dead} 个失效成员`, () => props.run(() => request('/api/pool/prune', { route: pool.route })), {
+              danger: true, title: '把指向已被删除的服务商的成员一次清出去',
+            })
             : null,
         ),
       )
@@ -389,6 +737,32 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null)
       const [candidates, setCandidates] = React.useState([])
       const [error, setError] = React.useState(null)
+      // 自绘对话框，替掉原生 confirm/prompt：原生弹窗在 DS Bot 的窗口里会跑到
+      // 渲染层之外，样式、深色模式和键盘行为都不受宿主控制。
+      const [dialog, setDialog] = React.useState(null)
+
+      const ask = React.useCallback((spec) => new Promise((resolve) => {
+        setDialog({ spec, resolve, value: spec.value })
+      }), [])
+
+      const answer = (value) => {
+        const current = dialog
+        setDialog(null)
+        if (current !== null) current.resolve(value)
+      }
+
+      React.useEffect(() => {
+        if (dialog === null) return undefined
+        if (typeof document === 'undefined') return undefined
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            setDialog(null)
+            dialog.resolve(null)
+          }
+        }
+        document.addEventListener('keydown', onKey)
+        return () => { document.removeEventListener('keydown', onKey) }
+      })
 
       const refresh = React.useCallback(async () => {
         try {
@@ -433,13 +807,34 @@ window.__ModuleLoader__.load({
         }
         shellIndex.get(key).pools.push(pool)
       }
-      const createPool = () => {
-        const source = pools[0]
-        const name = prompt('新号池叫什么？（比如「个人用」「工作用」）', `号池 ${pools.length + 1}`)
+
+      // 整体状态带：全池合计。让用户一眼看完整台机器还剩多少号能用。
+      const totals = pools.reduce((acc, pool) => {
+        const ready = pool.readyCount === undefined ? pool.members.filter(member => member.ready).length : pool.readyCount
+        acc.ready += ready
+        acc.members += pool.members.length
+        acc.cooling += pool.coolingCount ?? 0
+        acc.dead += pool.deadCount ?? 0
+        const next = pool.nextRecoverySeconds
+        if (typeof next === 'number' && next > 0) {
+          acc.recovery = acc.recovery === null ? next : Math.min(acc.recovery, next)
+        }
+        return acc
+      }, { ready: 0, members: 0, cooling: 0, dead: 0, recovery: null })
+
+      const createPool = async () => {
+        const name = await ask({
+          kind: 'prompt',
+          title: '新建号池',
+          body: '新号池叫什么？（比如「个人用」「工作用」）',
+          value: `号池 ${pools.length + 1}`,
+          confirmLabel: '创建',
+        })
         if (name === null) return
+        const source = pools[0]
         if (source !== undefined) {
           // 有池就照抄第一个池的成员和顺序，进来再改。
-          run(() => request('/api/pool/create', { name: name.trim() || undefined, from: source.route }))
+          run(() => request('/api/pool/create', { name: String(name).trim() || undefined, from: source.route }))
           return
         }
         // 一个池都没有（刚装好）：拿第一个可用服务商的第一个模型起个头，成员进页面再加。
@@ -449,33 +844,93 @@ window.__ModuleLoader__.load({
           return
         }
         run(() => request('/api/pool/create', {
-          name: name.trim() || undefined,
+          name: String(name).trim() || undefined,
           members: [{ provider: seed.route, model: seed.models[0].id }],
         }))
       }
 
-      const head = h('div', { style: S.head },
-        h('h3', { style: S.title }, '号池（自动切换）'),
-        h('span', { style: S.sub }, state === null ? '读取中…' : `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`),
-        h('span', { style: S.grow }),
-        btn('新建号池', createPool, { disabled: state === null }),
+      const band = h('div', { className: 'klp-band' },
+        h('span', { className: 'klp-chip' },
+          h('span', { className: 'klp-dot' }),
+          `${pools.length} 个号池`),
+        state === null
+          ? null
+          : h('span', { className: `klp-chip${totals.ready > 0 ? ' klp-ok' : ' klp-bad'}` },
+            `${totals.ready}/${totals.members} 个号可用`),
+        state !== null && totals.cooling > 0
+          ? h('span', { className: 'klp-chip klp-warn' }, `${totals.cooling} 个在冷却`)
+          : null,
+        state !== null && totals.dead > 0
+          ? h('span', { className: 'klp-chip klp-bad' }, `${totals.dead} 个失效`)
+          : null,
+        state !== null && totals.recovery !== null
+          ? h('span', { className: 'klp-chip' }, `最早 ${fmtLeft(totals.recovery)}后恢复`)
+          : null,
+        h('span', { className: 'klp-grow' }),
+        btn('新建号池', createPool, { solid: true, disabled: state === null }),
         btn('刷新', () => { run(async () => {}) }),
       )
 
+      const style = h('style', { key: 'klp-style' }, CSS)
+
+      const dialogNode = dialog === null ? null : h('div', {
+        className: 'klp-scrim',
+        role: 'presentation',
+        onClick: () => answer(null),
+      },
+        h('div', {
+          className: 'klp-modal',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': dialog.spec.title,
+          onClick: (event) => event.stopPropagation(),
+        },
+          h('h4', { className: 'klp-modal-title' }, dialog.spec.title),
+          h('p', { className: 'klp-modal-body' }, dialog.spec.body),
+          dialog.spec.kind === 'prompt'
+            ? h('input', {
+              className: 'klp-input',
+              'aria-label': dialog.spec.title,
+              defaultValue: dialog.spec.value,
+              autoFocus: true,
+              onChange: (event) => { dialog.value = event.target.value },
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') answer(dialog.value ?? dialog.spec.value)
+              },
+            })
+            : null,
+          h('div', { className: 'klp-modal-actions' },
+            btn('取消', () => answer(null)),
+            btn(dialog.spec.confirmLabel || '确定', () => answer(
+              dialog.spec.kind === 'prompt' ? (dialog.value ?? dialog.spec.value) : true,
+            ), { solid: true, danger: dialog.spec.danger === true }),
+          ),
+        ),
+      )
+
+      const head = h('div', { className: 'klp-head' },
+        h('h3', { className: 'klp-title' }, '号池（自动切换）'),
+        h('p', { className: 'klp-sub' },
+          state === null ? '读取中…' : `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`),
+      )
+
       if (error !== null) {
-        return h('div', { style: S.wrap }, head,
-          h('p', { style: S.err }, `连不上号池服务（127.0.0.1:4111）：${error}`),
-          h('p', { style: S.sub }, 'DSH 里那条 llm-key-pool 插件如果被禁用，或者端口被改过，这里就读不到。'),
+        return h('div', { className: 'klp' }, style, head, band,
+          h('p', { className: 'klp-err' }, `连不上号池服务（127.0.0.1:4111）：${error}`),
+          h('p', { className: 'klp-note' }, 'DSH 里那条 llm-key-pool 插件如果被禁用，或者端口被改过，这里就读不到。'),
+          dialogNode,
         )
       }
 
-      return h('div', { style: S.wrap },
+      return h('div', { className: 'klp' },
+        style,
         head,
-        h('p', { style: Object.assign({}, S.sub, { marginBottom: 10 }) },
+        band,
+        h('p', { className: 'klp-note' },
           '每个号池在模型选择器里是一条独立线路：成员、顺序、冷却各记各的。点「复制」得到一个新池，再改名即可。'),
         pools.length === 0 && state !== null
-          ? h('p', { style: Object.assign({}, S.sub, { marginBottom: 10 }) },
-            '还没有号池。点右上「新建号池」，进去后再挑服务商和模型往里加成员。')
+          ? h('div', { className: 'klp-card' },
+            h('div', { className: 'klp-empty' }, '还没有号池。点上排「新建号池」，进去后再挑服务商和模型往里加成员。'))
           : null,
         shells.map((shell) => {
           const body = shell.pools.map(pool => h(PoolCard, {
@@ -483,23 +938,26 @@ window.__ModuleLoader__.load({
             pool,
             index: pools.indexOf(pool),
             total: pools.length,
+            routeOrder: pools.map(item => item.route),
             candidates,
             run,
+            ask,
           }))
           // 一个壳子里只有一个池时不画壳子标题，保持简洁。
           if (shell.pools.length === 1) return body[0]
-          return h('div', { key: `shell-${shell.key}`, style: S.shell },
-            h('div', { style: S.shellHead },
-              h('span', { style: S.shellTitle }, shell.title),
-              h('span', { style: S.badge }, `${shell.pools.length} 个小池`),
-              h('span', { style: S.sub }, '后台仍是各自独立的线路'),
+          return h('div', { key: `shell-${shell.key}`, className: 'klp-shell' },
+            h('div', { className: 'klp-shell-head' },
+              h('span', { className: 'klp-shell-title' }, shell.title),
+              h('span', { className: 'klp-chip' }, `${shell.pools.length} 个小池`),
+              h('span', { className: 'klp-note' }, '后台仍是各自独立的线路'),
             ),
             body,
           )
         }),
         state !== null && (state.blocked || []).length > 0
-          ? h('p', { style: S.err }, '这些号池挂不上去：' + state.blocked.map(item => `${item.route} — ${item.why}`).join('；'))
+          ? h('p', { className: 'klp-err' }, '这些号池挂不上去：' + state.blocked.map(item => `${item.route} — ${item.why}`).join('；'))
           : null,
+        dialogNode,
       )
     }
 

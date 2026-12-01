@@ -3,125 +3,273 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>号池管理</title>
 <style>
+  /* 配色直接取 DS Bot / DSH 自己的语义 token 值：浅色跟 dark 各一套，
+     这里没有宿主页面，所以把值抄进来，而不是引 --dsw-alias-*。
+     所有颜色只走局部变量，正文里不出现字面量色值。 */
   :root {
-    --bg: #0f1216;
-    --card: #161b22;
-    --card-2: #1c2230;
-    --line: #262d3a;
-    --ink: #e6edf3;
-    --ink-2: #8b949e;
-    --accent: #4f9cf9;
-    --good: #3fb950;
-    --warn: #d29922;
-    --bad: #f85149;
+    --ink: #0f1115;
+    --ink2: #61666b;
+    --ink3: #81858c;
+    --ink-cap: #adb2b8;
+    --on: #ffffff;
+    --page: #f5f6f7;
+    --card: #ffffff;
+    --layer: #ffffff;
+    --line: rgba(0,0,0,.10);
+    --line-weak: rgba(0,0,0,.06);
+    --stroke: rgba(0,0,0,.16);
+    --hover: rgba(38,49,72,.06);
+    --active: rgba(38,49,72,.10);
+    --accent: #4176e6;
+    --brand: #0f1115;
+    --brand-hover: #43454a;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --warn-ink: #8a5600;
+    --bad: #ec1313;
+    --tag: rgba(0,0,0,.06);
+    --tag-ink: rgba(0,0,0,.62);
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", "Fira Code", Consolas, Menlo, "PingFang SC", "Microsoft YaHei", monospace;
+    --r1: 4px; --r2: 8px; --r3: 12px; --r4: 16px;
+    --shadow: 0 1px 2px rgba(0,0,0,.04), 0 0 16px rgba(0,0,0,.03);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #f9fafb;
+      --ink2: #cfd3d6;
+      --ink3: #adb2b8;
+      --ink-cap: #81858c;
+      --on: #151517;
+      --page: #151517;
+      --card: #232324;
+      --layer: #2c2c2e;
+      --line: rgba(255,255,255,.12);
+      --line-weak: rgba(255,255,255,.06);
+      --stroke: rgba(255,255,255,.16);
+      --hover: rgba(255,255,255,.08);
+      --active: rgba(255,255,255,.12);
+      --accent: #7aaaff;
+      --brand: #f9fafb;
+      --brand-hover: #d8dadd;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --warn-ink: #f0b84a;
+      --bad: #f25a5a;
+      --tag: rgba(255,255,255,.09);
+      --tag-ink: rgba(249,250,251,.7);
+      --shadow: 0 1px 3px rgba(0,0,0,.32), 0 0 20px rgba(0,0,0,.24);
+    }
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0;
-    background: var(--bg);
+    background: var(--page);
     color: var(--ink);
-    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font: 13px/20px var(--font);
+    -webkit-font-smoothing: antialiased;
   }
-  header {
-    padding: 22px 26px 16px;
-    border-bottom: 1px solid var(--line);
-    position: sticky;
-    top: 0;
-    background: rgba(15, 18, 22, .94);
-    backdrop-filter: blur(8px);
-    z-index: 5;
+  .wrap {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 22px 20px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
-  h1 { margin: 0 0 4px; font-size: 19px; font-weight: 650; letter-spacing: .3px; }
-  .sub { margin: 0; color: var(--ink-2); font-size: 13px; }
-  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
-  .grow { flex: 1; }
+  header { display: flex; flex-direction: column; gap: 4px; }
+  h1 { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: -.01em; }
+  .sub { margin: 0; font-size: 13px; line-height: 20px; color: var(--ink3); }
+  .band { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .grow { flex: 1; min-width: 0; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 9px; border-radius: 999px;
+    background: var(--tag); color: var(--tag-ink);
+    font-size: 12px; line-height: 18px; white-space: nowrap; max-width: 100%;
+  }
+  .chip.code { font-family: var(--mono); font-size: 11.5px; }
+  .chip.ok { color: var(--ok); }
+  .chip.warn { color: var(--warn-ink); }
+  .chip.bad { color: var(--bad); }
+  .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
   button {
-    background: var(--card-2);
-    color: var(--ink);
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    padding: 6px 12px;
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-    transition: .14s;
+    flex: none; display: inline-flex; align-items: center; justify-content: center;
+    height: 26px; padding: 0 10px;
+    border: 1px solid var(--line); border-radius: 999px;
+    background: transparent; color: var(--ink2);
+    font-family: inherit; font-size: 12px; line-height: 1;
+    white-space: nowrap; cursor: pointer;
+    transition: background-color .12s ease, color .12s ease, border-color .12s ease, opacity .12s ease;
   }
-  button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  button:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+  button:active:not(:disabled) { background: var(--active); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button:disabled { opacity: .4; cursor: not-allowed; }
-  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
-  button.primary:hover { background: #2b7ff5; }
-  button.danger:hover { border-color: var(--bad); color: var(--bad); }
-  button.icon { padding: 4px 9px; font-size: 12px; }
-  main { padding: 20px 26px 70px; display: flex; flex-direction: column; gap: 16px; max-width: 1180px; }
-  .pool { background: var(--card); border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
-  .pool.off { opacity: .62; }
-  .pool-head { display: flex; gap: 10px; align-items: center; padding: 13px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  button.icon { width: 26px; padding: 0; }
+  button.solid { background: var(--brand); color: var(--on); border-color: transparent; font-weight: 500; }
+  button.solid:hover:not(:disabled) { background: var(--brand-hover); color: var(--on); }
+  button.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); background: transparent; }
+  button.solid.danger { background: var(--bad); color: var(--on); border-color: transparent; }
+  .note { margin: 0; font-size: 12.5px; line-height: 18px; color: var(--ink3); }
+  .err { margin: 0; font-size: 12.5px; line-height: 18px; color: var(--bad); }
+  main { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    border: .5px solid var(--stroke); border-radius: var(--r4);
+    background: var(--card); box-shadow: var(--shadow); overflow: hidden;
+  }
+  .card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 12px 14px; min-width: 0; }
+  .card-head.has-body { border-bottom: .5px solid var(--line-weak); }
+  /* 卡片头右侧那排操作：只让这一组整体换行，不跟左边的胶囊混着挤。 */
+  .head-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
   .name {
-    background: transparent; border: 1px solid transparent; border-radius: 6px;
-    color: var(--ink); font: inherit; font-size: 15px; font-weight: 620;
-    padding: 4px 8px; min-width: 120px; max-width: 320px;
+    flex: none; height: 26px; min-width: 110px; max-width: 240px; padding: 0 8px;
+    border: 1px solid transparent; border-radius: var(--r2); background: transparent;
+    color: var(--ink); font-family: inherit; font-size: 14px; font-weight: 600; outline: none;
+    transition: background-color .12s ease, border-color .12s ease;
   }
   .name:hover { border-color: var(--line); }
-  .name:focus { outline: none; border-color: var(--accent); background: var(--bg); }
-  .tag {
-    font-size: 11.5px; color: var(--ink-2); border: 1px solid var(--line);
-    border-radius: 20px; padding: 2px 9px; white-space: nowrap;
-  }
-  .tag.ok { color: var(--good); border-color: rgba(63,185,80,.4); }
-  .tag.bad { color: var(--warn); border-color: rgba(210,153,34,.4); }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .name:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); }
+  .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; min-width: 600px; border-collapse: collapse; font-size: 12.5px; table-layout: fixed; }
+  /* 列宽用 class 而不是行内 style：窄屏媒体查询才能覆盖它。 */
+  .col-rank { width: 26px; }
+  .col-who { width: 34%; }
+  .col-ops { width: 186px; }
   th {
-    text-align: left; font-weight: 500; color: var(--ink-2); font-size: 12px;
-    padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap;
+    text-align: left; font-weight: 500; color: var(--ink3); font-size: 11.5px;
+    padding: 7px 10px; border-bottom: .5px solid var(--line-weak); white-space: nowrap;
   }
-  td { padding: 7px 10px; border-bottom: 1px solid rgba(38,45,58,.55); vertical-align: middle; }
-  tr:last-child td { border-bottom: none; }
-  td.mono, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
-  td.num { color: var(--ink-2); width: 42px; }
-  .dim { color: var(--ink-2); }
-  .state { font-size: 12px; white-space: nowrap; }
-  .state i { font-style: normal; }
-  .state.ready { color: var(--good); }
-  .state.cool { color: var(--warn); }
-  .state.off2 { color: var(--ink-2); }
-  .acts { display: flex; gap: 5px; justify-content: flex-end; }
-  .add { display: flex; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); background: rgba(28,34,48,.35); flex-wrap: wrap; align-items: center; }
+  td { padding: 8px 10px; border-bottom: .5px solid var(--line-weak); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: var(--hover); }
+  /* 拖拽排序：整行/整张卡按住就能拖，不用专门找手柄。落在上半区=插到它前面，下半区=后面。 */
+  tbody tr { cursor: grab; }
+  tbody tr.klp-dragging { opacity: .4; }
+  tbody tr.klp-drop-before td { box-shadow: inset 0 2px 0 var(--accent); }
+  tbody tr.klp-drop-after td { box-shadow: inset 0 -2px 0 var(--accent); }
+  .card { cursor: grab; }
+  .card.klp-dragging { opacity: .5; }
+  .card.klp-drop-before { box-shadow: inset 0 3px 0 var(--accent); }
+  .card.klp-drop-after { box-shadow: inset 0 -3px 0 var(--accent); }
+  /* 抓在输入框、下拉、按钮上时不启动拖拽，保证这些控件照常使用。 */
+  .card input, .card select, .card button, .card a { cursor: auto; }
+  .mono { font-family: var(--mono); font-size: 11.5px; line-height: 16px; color: var(--ink3); word-break: break-word; }
+  .cell { font-size: 13px; line-height: 19px; color: var(--ink); word-break: break-word; overflow-wrap: anywhere; }
+  /* 长内容按两行截断，鼠标悬停看全文：不靠横向拉宽表格换可读性。 */
+  .clip { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+  .clip-1 { -webkit-line-clamp: 1; }
+  .cell { font-size: 13px; line-height: 19px; color: var(--ink); word-break: break-word; }
+  .num { width: 28px; }
+  .state { font-size: 12.5px; line-height: 18px; }
+  .tone-ok { color: var(--ok); }
+  .tone-warn { color: var(--warn-ink); }
+  .tone-bad { color: var(--bad); }
+  .tone-dim { color: var(--ink3); }
+  .tone-accent { color: var(--accent); }
+  .acts { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
+  /* 操作列：档位在上、按钮在下，都靠右。 */
+  .ops { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .th-ops { text-align: right; }
+  .foot {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px; border-top: .5px solid var(--line-weak); min-width: 0;
+  }
   select, input[type=text] {
-    background: var(--bg); color: var(--ink); border: 1px solid var(--line);
-    border-radius: 7px; padding: 6px 9px; font: inherit; font-size: 13px; max-width: 240px;
+    flex: none; height: 26px; padding: 0 8px;
+    border: 1px solid var(--line); border-radius: var(--r2);
+    background: var(--card); color: var(--ink);
+    font-family: inherit; font-size: 12px; outline: none; min-width: 0; max-width: 190px;
   }
-  select:focus, input[type=text]:focus { outline: none; border-color: var(--accent); }
+  select { cursor: pointer; max-width: 180px; }
+  select:focus-visible, input[type=text]:focus-visible { border-color: var(--accent); }
+  .field { font-family: var(--mono); }
+  .shell { display: flex; flex-direction: column; gap: 12px; padding-left: 12px; border-left: 2px solid var(--line-weak); min-width: 0; }
+  .shell-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .shell-title { font-size: 13px; line-height: 19px; font-weight: 600; color: var(--ink); }
+  .empty { padding: 28px 14px; text-align: center; color: var(--ink3); font-size: 13px; line-height: 20px; }
   .toast {
-    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-    background: #22272e; border: 1px solid var(--line); color: var(--ink);
-    padding: 9px 16px; border-radius: 9px; font-size: 13px; opacity: 0;
-    pointer-events: none; transition: .2s; max-width: 90vw;
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(6px);
+    max-width: calc(100vw - 32px); padding: 8px 14px;
+    border: .5px solid var(--stroke); border-radius: 999px;
+    background: var(--layer); color: var(--ink); box-shadow: var(--shadow);
+    font-size: 12.5px; line-height: 18px; opacity: 0; pointer-events: none;
+    transition: opacity .16s ease, transform .16s ease; z-index: 90;
   }
-  .toast.show { opacity: 1; }
-  .toast.err { border-color: var(--bad); color: #ffb4ae; }
-  .empty { padding: 34px; text-align: center; color: var(--ink-2); }
-  .shell { border-left: 2px solid var(--line); padding-left: 12px; margin-bottom: 14px; }
-  .shell-head { display: flex; gap: 8px; align-items: center; margin: 2px 0 9px; }
-  .shell-title { font-size: 14px; font-weight: 650; }
-  .hint { color: var(--ink-2); font-size: 12.5px; padding: 0 16px 12px; }
-  code { background: rgba(110,118,129,.18); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.err { border-color: var(--bad); color: var(--bad); }
+  .scrim {
+    position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center;
+    padding: 20px; background: rgba(0,0,0,.35);
+  }
+  .scrim[hidden] { display: none; }
+  .modal {
+    width: min(420px, 100%); max-height: calc(100vh - 40px); overflow: auto;
+    display: flex; flex-direction: column; gap: 12px; padding: 16px;
+    border: .5px solid var(--stroke); border-radius: var(--r4);
+    background: var(--layer); box-shadow: var(--shadow); color: var(--ink);
+  }
+  .modal h2 { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; }
+  .modal p { margin: 0; font-size: 13px; line-height: 20px; color: var(--ink2); }
+  .modal input { width: 100%; max-width: none; font-family: var(--mono); }
+  .modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  /* 设置页给的宽度常常只有 600～700：这时不能让横向滚动把操作列推到看不见。
+     做法是操作列那几个按钮原地变窄（少一点内边距、字号小半档），
+     一排五颗仍然放得下，不改结构、也不折成好几行。 */
+  @media (max-width: 780px) {
+    table { min-width: 0; }
+    .col-who { width: 30%; }
+    .col-ops { width: 172px; }
+    .ops button { padding: 0 7px; font-size: 11.5px; }
+    .ops button.icon { width: 24px; padding: 0; }
+    .acts { gap: 3px; }
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 16px 12px 56px; }
+    h1 { font-size: 16px; line-height: 24px; }
+    .card-head { padding: 10px 12px; gap: 6px; }
+    .foot { padding: 10px 12px; }
+    .name { max-width: 150px; }
+    th, td { padding: 7px 8px; }
+    /* 再窄就不硬挤：表格保底宽度 + 横向滚动，比把按钮折成三行更好读。 */
+    table { min-width: 560px; }
+    .col-ops { width: 186px; }
+    .ops button { padding: 0 10px; font-size: 12px; }
+    .ops button.icon { width: 26px; padding: 0; }
+    .acts { gap: 4px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>号池管理</h1>
-  <p class="sub">每个号池在模型选择器里是一条独立线路。成员、顺序、冷却全部各记各的 —— 一个池子烧完了，另一个池子照常跑。</p>
-  <div class="bar">
-    <button class="primary" id="create">＋ 新建号池</button>
-    <button id="refresh">刷新</button>
+<div class="wrap">
+  <header>
+    <h1>号池管理</h1>
+    <p class="sub">每个号池在模型选择器里是一条独立线路。成员、顺序、冷却全部各记各的 —— 一个池子烧完了，另一个池子照常跑。</p>
+  </header>
+  <div class="band">
+    <span class="chip"><span class="dot"></span><span id="meta">读取中…</span></span>
     <span class="grow"></span>
-    <span class="dim" id="meta">…</span>
+    <button class="solid" id="create" type="button">＋ 新建号池</button>
+    <button id="refresh" type="button">刷新</button>
   </div>
-</header>
-<main id="pools"><div class="empty">读取中…</div></main>
-<div class="toast" id="toast"></div>
+  <main id="pools"><div class="empty">读取中…</div></main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="scrim" id="scrim" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title">标题</h2>
+    <p id="modal-body">说明</p>
+    <input type="text" id="modal-input" aria-labelledby="modal-title" hidden>
+    <div class="modal-actions">
+      <button id="modal-cancel" type="button">取消</button>
+      <button class="solid" id="modal-ok" type="button">确定</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id)
@@ -138,6 +286,49 @@ function toast(text, isError) {
   el._t = setTimeout(() => { el.className = 'toast' }, isError ? 4200 : 2200)
 }
 
+/** 自绘对话框：替掉原生 confirm/prompt。回车确认、Esc/点背景取消。 */
+function ask(spec) {
+  return new Promise((resolve) => {
+    const scrim = $('scrim')
+    const input = $('modal-input')
+    const ok = $('modal-ok')
+    $('modal-title').textContent = spec.title
+    $('modal-body').textContent = spec.body
+    ok.textContent = spec.confirmLabel || '确定'
+    ok.className = `solid${spec.danger ? ' danger' : ''}`
+    if (spec.kind === 'prompt') {
+      input.hidden = false
+      input.value = spec.value || ''
+    } else {
+      input.hidden = true
+      input.value = ''
+    }
+    scrim.hidden = false
+    const done = (value) => {
+      scrim.hidden = true
+      document.removeEventListener('keydown', onKey, true)
+      scrim.removeEventListener('click', onScrim)
+      ok.removeEventListener('click', onOk)
+      $('modal-cancel').removeEventListener('click', onCancel)
+      input.removeEventListener('keydown', onInputKey)
+      resolve(value)
+    }
+    const onOk = () => done(spec.kind === 'prompt' ? input.value : true)
+    const onCancel = () => done(null)
+    const onScrim = (event) => { if (event.target === scrim) done(null) }
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.stopPropagation(); done(null) }
+    }
+    const onInputKey = (event) => { if (event.key === 'Enter') onOk() }
+    ok.addEventListener('click', onOk)
+    $('modal-cancel').addEventListener('click', onCancel)
+    scrim.addEventListener('click', onScrim)
+    document.addEventListener('keydown', onKey, true)
+    input.addEventListener('keydown', onInputKey)
+    if (spec.kind === 'prompt') { input.focus(); input.select() } else { ok.focus() }
+  })
+}
+
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
     method: 'POST',
@@ -152,7 +343,151 @@ async function api(path, body) {
 async function loadState() {
   const data = await api('/api/state')
   state = data
+  applyHostTheme(data.theme)
   render()
+}
+
+// ---------- 跟宿主同色 ----------
+// 后端把 DS Bot 当前主题（含用户自建 my-* 主题）读出来给前端；这里把它翻译成
+// 面板自己的 CSS 变量。用 inline style 写在 <html> 上，能盖过样式表里的深浅媒体查询。
+// 读不到宿主主题（known:false）就撤掉覆盖，回到面板自带的两套默认色。
+let hostTheme = null
+const HOST_VARS = ['--page','--card','--layer','--ink','--ink2','--ink3','--ink-cap','--on',
+  '--line','--line-weak','--stroke','--hover','--active','--accent','--brand','--brand-hover',
+  '--tag','--tag-ink']
+
+function onInk(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '')
+  if (!m) return '#ffffff'
+  const n = parseInt(m[1], 16)
+  const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+  const L = 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+  return L > 0.42 ? '#141414' : '#ffffff'
+}
+
+function applyHostTheme(theme) {
+  hostTheme = theme ?? null
+  const root = document.documentElement
+  const palette = theme && theme.known === true && theme.light && theme.dark
+    ? (theme.mode === 'dark' || (theme.mode !== 'light' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches) ? theme.dark : theme.light)
+    : null
+  if (!palette) {
+    for (const name of HOST_VARS) root.style.removeProperty(name)
+    root.style.removeProperty('color-scheme')
+    root.removeAttribute('data-klp-theme')
+    return
+  }
+  const isDark = theme.mode === 'dark' || (theme.mode !== 'light' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches)
+  root.setAttribute('data-klp-theme', isDark ? 'dark' : 'light')
+  root.style.setProperty('color-scheme', isDark ? 'dark' : 'light')
+  const { bg, card, bubble, text, accent } = palette
+  const set = (name, value) => root.style.setProperty(name, value)
+  set('--page', bg)
+  set('--card', card)
+  set('--layer', bubble)
+  set('--ink', text)
+  set('--ink2', `color-mix(in srgb, ${text} 72%, transparent)`)
+  set('--ink3', `color-mix(in srgb, ${text} 55%, transparent)`)
+  set('--ink-cap', `color-mix(in srgb, ${text} 45%, transparent)`)
+  set('--line', `color-mix(in srgb, ${text} 12%, transparent)`)
+  set('--line-weak', `color-mix(in srgb, ${text} 7%, transparent)`)
+  set('--stroke', `color-mix(in srgb, ${text} 18%, transparent)`)
+  set('--hover', `color-mix(in srgb, ${text} 7%, transparent)`)
+  set('--active', `color-mix(in srgb, ${text} 12%, transparent)`)
+  set('--accent', accent)
+  set('--brand', accent)
+  set('--brand-hover', `color-mix(in srgb, ${accent} 86%, ${isDark ? '#ffffff' : '#000000'})`)
+  set('--tag', `color-mix(in srgb, ${text} 8%, transparent)`)
+  set('--tag-ink', `color-mix(in srgb, ${text} 65%, transparent)`)
+  set('--on', onInk(accent))
+}
+
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  if (hostTheme && hostTheme.known === true) applyHostTheme(hostTheme)
+})
+
+// ---------- 拖动排序 ----------
+// 原生 HTML5 拖拽，不引第三方库。按住整行 / 整张卡就能拖；落点在目标的上半区
+// 就插到它前面、下半区插到它后面，松手时按目标序号调一次 move-to 接口。
+// 用 move-to 而不是连点上/下移：中途刷新、跨多个位置都不会错位。
+let dragState = null
+
+function dropSide(node, event) {
+  const rect = node.getBoundingClientRect()
+  return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+}
+
+function clearMarks(container) {
+  if (!container) return
+  for (const node of container.querySelectorAll('.klp-drop-before,.klp-drop-after')) {
+    node.classList.remove('klp-drop-before', 'klp-drop-after')
+  }
+}
+
+/**
+ * 把一个节点变成可拖的排序项。
+ * options: { kind, key, onDrop(fromKey, toKey, side) }
+ * kind 用来区分「在拖成员」和「在拖号池」，跨种类不接。
+ */
+function sortable(node, options) {
+  node.setAttribute('draggable', 'true')
+  node.addEventListener('dragstart', (event) => {
+    // 抓在下拉/输入框/按钮上时不启动拖拽，否则这些控件会失灵。
+    if (event.target.closest('input,select,button,a,textarea')) {
+      event.preventDefault()
+      return
+    }
+    // 池卡里套着成员表：从表格里起手的是拖成员，不是拖整池。
+    if (options.skip !== undefined && event.target.closest(options.skip)) {
+      event.preventDefault()
+      return
+    }
+    dragState = { kind: options.kind, key: String(options.key) }
+    node.classList.add('klp-dragging')
+    event.stopPropagation()
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      // Firefox 不写一次数据就不会真的开始拖。
+      try { event.dataTransfer.setData('text/plain', String(options.key)) } catch {}
+    }
+  })
+  node.addEventListener('dragend', () => {
+    node.classList.remove('klp-dragging')
+    clearMarks(node.parentElement)
+    dragState = null
+  })
+  node.addEventListener('dragover', (event) => {
+    if (!dragState || dragState.kind !== options.kind || dragState.key === String(options.key)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    clearMarks(node.parentElement)
+    node.classList.add(dropSide(node, event) === 'before' ? 'klp-drop-before' : 'klp-drop-after')
+  })
+  node.addEventListener('drop', async (event) => {
+    if (!dragState || dragState.kind !== options.kind || dragState.key === String(options.key)) return
+    event.preventDefault()
+    event.stopPropagation()
+    const side = dropSide(node, event)
+    clearMarks(node.parentElement)
+    const from = dragState.key
+    dragState = null
+    try {
+      await options.onDrop(from, String(options.key), side)
+    } catch (error) {
+      toast(error.message, true)
+    }
+  })
+}
+
+/** 「把这堆东西里的 from 挪到 to 前/后」→ 目标序号（0 起，已按抽走 from 之后的顺序算）。 */
+function indexAfterMove(keys, from, to, side) {
+  const rest = keys.filter(key => key !== from)
+  const at = rest.indexOf(to)
+  if (at < 0) return -1
+  return side === 'before' ? at : at + 1
 }
 
 async function loadCandidates() {
@@ -177,13 +512,83 @@ function el(tag, props = {}, children = []) {
   return node
 }
 
+/**
+ * 把冷却原因翻成一句人话。上游给的是裸状态码 + JSON 报错体，
+ * 直接摆进表格谁都读不懂；认得的翻中文，认不得的留原始码。
+ */
+const REASONS = {
+  quota: '额度用尽',
+  ratelimit: '触发限流',
+  auth: '鉴权失败',
+  network: '连不上',
+  timeout: '超时',
+  server: '上游报错',
+  transient: '临时故障',
+  model: '模型不可用',
+  unknown: '原因未明',
+}
+
 function fmtLeft(seconds) {
   if (seconds === undefined || seconds === null) return ''
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  if (h > 0) return `${h} 小时 ${m} 分`
-  if (m > 0) return `${m} 分`
-  return `${seconds} 秒`
+  const total = Math.max(0, Math.floor(seconds))
+  const days = Math.floor(total / 86400)
+  const hours = Math.floor((total % 86400) / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  // 冷却只显示天/小时/分；不到 1 分才写秒（这时候秒在跳，写秒才有意义）。
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`
+  if (minutes > 0) return `${minutes} 分`
+  return `${total} 秒`
+}
+
+/**
+ * 一个成员的用量摘要。正文只留用户会看的三样：消耗 token、缓存命中率、首字延迟；
+ * 入/出明细和吐字速度放进悬停提示 —— 窄屏下状态列只有一百多像素，正文塞满了
+ * 会折行压到操作按钮上。全都没有就返回空串，宁可这行空着，也不写一串 0 骗人。
+ */
+function usageFigures(member) {
+  const usage = member.usage
+  if (usage === undefined || usage === null) return null
+  const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+  const input = num(usage.input)
+  const cacheRead = num(usage.cacheRead)
+  const cacheWrite = num(usage.cacheWrite)
+  const output = num(usage.output)
+  const promptTokens = input + cacheRead + cacheWrite
+  const decodeMs = num(usage.decodeMs)
+  const decodeTokens = num(usage.decodeTokens)
+  return {
+    promptTokens,
+    output,
+    total: promptTokens + output,
+    rate: promptTokens > 0 ? cacheRead / promptTokens * 100 : 0,
+    firstChunkMs: num(usage.firstChunkMs),
+    speed: decodeMs > 0 && decodeTokens > 0 ? decodeTokens / (decodeMs / 1000) : 0,
+  }
+}
+
+/** 四舍五入到一位小数的百分比：0.4% 不能被抹成 0%，看着像没命中。 */
+const roundPct = value => (value >= 10 ? Math.round(value) : Math.round(value * 10) / 10)
+
+/** 正文：消耗多少 token · 缓存命中率 · 首字延迟。 */
+function usageText(member) {
+  const figures = usageFigures(member)
+  if (figures === null) return ''
+  const parts = []
+  if (figures.total > 0) parts.push(`消耗 ${fmtTokens(figures.total)}`)
+  if (figures.promptTokens > 0) parts.push(`缓存 ${roundPct(figures.rate)}%`)
+  if (figures.firstChunkMs > 0) parts.push(`首字 ${(figures.firstChunkMs / 1000).toFixed(1)}s`)
+  return parts.join(' · ')
+}
+
+/** 悬停明细：输入/输出明细、吐字速度。正文放不下的都在这儿。 */
+function usageDetail(member) {
+  const figures = usageFigures(member)
+  if (figures === null) return ''
+  const parts = []
+  if (figures.total > 0) parts.push(`入 ${fmtTokens(figures.promptTokens)} / 出 ${fmtTokens(figures.output)}`)
+  if (figures.speed > 0) parts.push(`${roundPct(figures.speed)} tok/s`)
+  return parts.join(' · ')
 }
 
 /** 1048576 → 1M；8192 → 8K。 */
@@ -209,25 +614,6 @@ function capacityText(member) {
   return parts.length === 0 ? '容量：未声明' : parts.join(' · ')
 }
 
-/** 手动检测结论一行：running 蓝、通过 绿、未恢复/异常 红。没探过返回空节点。 */
-function probeLine(member) {
-  const probe = member.probe
-  if (!probe) return document.createTextNode('')
-  const when = new Date(probe.at).toLocaleTimeString()
-  let color = '#58a6ff'
-  let text = '检测中…'
-  if (probe.status === 'ok') {
-    color = '#3fb950'
-    text = `检测通过 · ${when} · ${(probe.elapsedMs / 1000).toFixed(1)}s`
-    if (probe.sample) text += ` · 回“${probe.sample}”`
-  } else if (probe.status === 'fail' || probe.status === 'error') {
-    color = '#f85149'
-    const reason = probe.message || probe.code || probe.kind || ''
-    text = `检测未恢复 · ${when}${reason ? ` · ${reason.slice(0, 60)}` : ''}`
-  }
-  return el('div', { class: 'mono', style: `color:${color}`, title: probe.message || text, text })
-}
-
 /** 哪些号池是展开的。默认全部收起。 */
 const openState = new Map()
 
@@ -237,7 +623,8 @@ function render() {
   const pools = state.pools || []
   $('meta').textContent = `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`
   if (pools.length === 0) {
-    main.append(el('div', { class: 'empty', text: '还没有号池，点左上角新建一个。' }))
+    main.append(el('div', { class: 'card' },
+      [el('div', { class: 'empty', text: '还没有号池，点上排「新建号池」建一个。' })]))
     return
   }
   // 按壳子归组：同一个壳子下的池排在一起。只影响排版，后台每条池仍是独立路由。
@@ -260,19 +647,15 @@ function render() {
     const wrap = el('div', { class: 'shell' })
     wrap.append(el('div', { class: 'shell-head' }, [
       el('span', { class: 'shell-title', text: shell.title }),
-      el('span', { class: 'tag', text: `${shell.pools.length} 个小池` }),
-      el('span', { class: 'dim', text: '后台仍是各自独立的线路' }),
+      el('span', { class: 'chip', text: `${shell.pools.length} 个小池` }),
+      el('span', { class: 'note', text: '后台仍是各自独立的线路' }),
     ]))
     for (const pool of shell.pools) wrap.append(renderPool(pool, pools.indexOf(pool), pools.length))
     main.append(wrap)
   }
   if ((state.blocked || []).length > 0) {
-    const note = el('div', { class: 'hint' })
-    note.append(el('span', { text: '这些号池挂不上去：' }))
-    for (const item of state.blocked) {
-      note.append(el('code', { text: `${item.route} — ${item.why}` }))
-      note.append(document.createTextNode(' '))
-    }
+    const note = el('p', { class: 'err', text: '这些号池挂不上去：' })
+    for (const item of state.blocked) note.textContent += `${item.route} — ${item.why}；`
     main.append(note)
   }
 }
@@ -282,9 +665,9 @@ function renderPool(pool, index, total) {
   const cooling = pool.coolingCount ?? 0
   const dead = pool.deadCount ?? 0
   const isOpen = openState.get(pool.route) === true
-  const card = el('div', { class: `pool${pool.registered ? '' : ' off'}` })
+  const card = el('div', { class: 'card' })
 
-  const nameInput = el('input', { class: 'name', type: 'text', value: pool.displayName })
+  const nameInput = el('input', { class: 'name', type: 'text', value: pool.displayName, 'aria-label': '号池名字' })
   nameInput.addEventListener('focus', () => { editing = true })
   nameInput.addEventListener('blur', async () => {
     editing = false
@@ -309,31 +692,36 @@ function renderPool(pool, index, total) {
   if (dead > 0) summaryParts.push(`${dead} 已删除`)
   if (cooling > 0 && pool.nextRecoverySeconds) summaryParts.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
-  const head = el('div', { class: 'pool-head' }, [
+  const head = el('div', { class: `card-head${isOpen ? ' has-body' : ''}` }, [
     el('button', {
       class: 'icon',
       text: isOpen ? '▾' : '▸',
       title: isOpen ? '收起' : '展开成员',
+      'aria-expanded': isOpen ? 'true' : 'false',
+      'aria-label': isOpen ? '收起成员表' : '展开成员表',
       onclick: () => {
         openState.set(pool.route, !isOpen)
         render()
       },
     }),
     nameInput,
-    el('span', { class: `tag${pool.registered ? ' ok' : ' bad'}`, text: pool.registered ? '在模型选择器里' : '未挂上' }),
-    el('span', { class: 'tag mono', text: pool.route }),
-    el('span', { class: 'tag mono', text: pool.model, title: '池对外只暴露这一个模型编号；前端不用换' }),
+    el('span', { class: `chip${pool.registered ? ' ok' : ' warn'}` }, [
+      el('span', { class: 'dot' }),
+      document.createTextNode(pool.registered ? '在模型选择器里' : '未挂上'),
+    ]),
+    el('span', { class: 'chip code', text: pool.route }),
+    el('span', { class: 'chip code', text: pool.model, title: '池对外只暴露这一个模型编号；前端不用换' }),
     pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
       ? el('span', {
-        class: 'tag',
+        class: 'chip',
         text: `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`,
         title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
       })
       : document.createTextNode(''),
-    el('span', { class: `tag${dead > 0 ? ' bad' : ''}`, text: summaryParts.join(' · ') }),
+    el('span', { class: `chip${dead > 0 ? ' bad' : ''}`, text: summaryParts.join(' · ') }),
     el('span', { class: 'grow' }),
+    el('div', { class: 'head-acts' }, [
     el('button', {
-      class: 'icon',
       text: '复制',
       title: '复制这个号池的全部成员和顺序，得到一个完全独立的池子',
       onclick: async () => {
@@ -345,7 +733,6 @@ function renderPool(pool, index, total) {
       },
     }),
     el('button', {
-      class: 'icon',
       text: pool.shareCooldown ? '冷却：共享' : '冷却：独立',
       title: '独立 = 这个池的冷却只记在自己账上；共享 = 同一个 key 在其他池被冷却时这里也算冷却',
       onclick: async () => {
@@ -357,21 +744,23 @@ function renderPool(pool, index, total) {
       },
     }),
     el('button', {
-      class: 'icon', text: '↑', title: '整体上移', disabled: index === 0 ? 'disabled' : undefined,
+      class: 'icon', text: '↑', title: '整体上移', 'aria-label': '号池整体上移',
+      disabled: index === 0 ? 'disabled' : undefined,
       onclick: async () => {
         try { await api('/api/pool/move', { route: pool.route, dir: -1 }); await loadState() }
         catch (e) { toast(e.message, true) }
       },
     }),
     el('button', {
-      class: 'icon', text: '↓', title: '整体下移', disabled: index === total - 1 ? 'disabled' : undefined,
+      class: 'icon', text: '↓', title: '整体下移', 'aria-label': '号池整体下移',
+      disabled: index === total - 1 ? 'disabled' : undefined,
       onclick: async () => {
         try { await api('/api/pool/move', { route: pool.route, dir: 1 }); await loadState() }
         catch (e) { toast(e.message, true) }
       },
     }),
     el('button', {
-      class: 'icon', text: '清冷却', title: '把这个池里所有成员立刻放回调度',
+      text: '清冷却', title: '把这个池里所有成员立刻放回调度',
       onclick: async () => {
         try {
           const data = await api('/api/reset', { route: pool.route })
@@ -381,66 +770,78 @@ function renderPool(pool, index, total) {
       },
     }),
     el('button', {
-      class: 'icon danger', text: '删除', disabled: total <= 1 ? 'disabled' : undefined,
+      class: 'danger', text: '删除',
+      disabled: total <= 1 ? 'disabled' : undefined,
       title: total <= 1 ? '至少要留一个号池' : '删掉这个号池',
       onclick: async () => {
-        if (!confirm(`删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`)) return
+        const yes = await ask({
+          title: '删除号池',
+          body: `删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`,
+          confirmLabel: '删除',
+          danger: true,
+        })
+        if (yes !== true) return
         try { await api('/api/pool/delete', { route: pool.route }); toast('已删除'); await loadState() }
         catch (e) { toast(e.message, true) }
       },
     }),
+    ]),
   ])
   card.append(head)
 
   if (!isOpen) {
     // 收起状态：只留一行概要；有失效成员时明确写出来。
     if (dead > 0) {
-      card.append(el('div', { class: 'hint' }, [
-        el('span', { text: `${dead} 个成员指向已经被删掉的服务商，轮转时不会用它们。展开后可一键清理。` }),
+      card.append(el('div', { class: 'foot', style: 'border-top:0;padding-top:0' }, [
+        el('p', { class: 'err', text: `${dead} 个成员指向已经被删掉的服务商，轮转时不会用它们。展开后可一键清理。` }),
       ]))
     }
     return card
   }
 
   const table = el('table')
+  const colgroup = el('colgroup')
+  for (const cls of ['col-rank', 'col-who', '', 'col-ops']) {
+    colgroup.append(el('col', cls === '' ? {} : { class: cls }))
+  }
+  table.append(colgroup)
   table.append(el('thead', {}, [el('tr', {}, [
-    el('th', { text: '序' }),
-    el('th', { text: '成员 / 容量' }),
-    el('th', { text: '服务商 / 模型' }),
-    el('th', { text: '思考' }),
-    el('th', { text: '状态 / 统计' }),
-    el('th', { text: '' }),
+    el('th', { text: '序', scope: 'col' }),
+    el('th', { text: '成员 / 容量 / 服务商', scope: 'col' }),
+    el('th', { text: '状态 / 统计', scope: 'col' }),
+    el('th', { text: '思考 / 操作', scope: 'col', class: 'th-ops' }),
   ])]))
   const tbody = el('tbody')
   pool.members.forEach((member, mIndex) => {
+    const kind = typeof member.lastKind === 'string' ? member.lastKind.toLowerCase().replace(/[^a-z]/g, '') : ''
+    const code = member.lastCode === undefined || member.lastCode === null ? '' : String(member.lastCode)
+    // 一句人话；认不得的退回原始码。原始报错体在下面单独一行，这里不重复。
+    const reasonText = REASONS[kind] ?? (code === 'undefined' ? '' : code)
     const status = member.available === false
-      ? el('span', { class: 'state', style: 'color:#f85149', text: '服务商已删除' })
+      ? el('span', { class: 'state tone-bad', text: '服务商已删除' })
       : !member.enabled
-        ? el('span', { class: 'state off2', text: '已停用' })
+        ? el('span', { class: 'state tone-dim', text: '已停用' })
         : member.cooling
-          ? el('span', { class: 'state cool' }, [
-              el('i', { text: `冷却 ${fmtLeft(member.coolingSecondsLeft)}` }),
-              member.lastKind ? el('i', { text: ` · ${member.lastKind}` }) : document.createTextNode(''),
-            ])
-          : el('span', { class: 'state ready', text: '可用' })
+          ? el('span', { class: 'state tone-warn', text: `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText ? ` · ${reasonText}` : ''}` })
+          : el('span', { class: 'state tone-ok', text: '可用' })
 
-    const stats = [
-      `成功 ${member.okCount}`,
-      member.failCount > 0 ? `失败 ${member.failCount}` : '',
-      member.lastOkAt ? `上次成功 ${new Date(member.lastOkAt).toLocaleTimeString()}` : '',
-    ].filter(part => part !== '').join(' · ')
+    // 统计行只留用户要的四项（冷缺在状态里、token/缓存/延迟在这里）；入出明细、
+    // 吐字速度和成功失败次数都挪到悬停提示，不占版面。
+    const stats = usageText(member)
+    const detail = [usageDetail(member), `累计 ${member.okCount ?? 0} 次成功 · ${member.failCount ?? 0} 次失败`]
+      .filter(text => text !== '').join('\n')
 
     // 思考档位：只有这个成员真的声明了档位时才给下拉，否则显示 —。
-    const effortCell = (() => {
+    const effortControl = (() => {
       const efforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
       if (efforts.length === 0) {
-        return el('td', {
-          class: 'mono dim',
-          text: '—',
+        return el('span', {
+          class: 'mono',
+          text: '思考 —',
           title: '这个服务商没声明思考档位：它照常参与轮转，但会话里选了档位也不会把档位字段发给它，走它自己的默认思考强度（不会被上游以"不支持该档位"打回）',
         })
       }
-      const select = el('select')
+      const select = el('select', { 'aria-label': `${member.label} 的思考档位` })
       select.append(el('option', { value: '', text: '跟随' }))
       for (const id of efforts) select.append(el('option', { value: id, text: id }))
       select.value = member.reasoningEffort ?? ''
@@ -453,12 +854,13 @@ function renderPool(pool, index, total) {
           toast(e.message, true)
         }
       })
-      return el('td', {}, [select])
+      return select
     })()
 
     const actions = el('div', { class: 'acts' }, [
       el('button', {
-        class: 'icon', text: '↑', disabled: mIndex === 0 ? 'disabled' : undefined,
+        class: 'icon', text: '↑', 'aria-label': '往前排',
+        disabled: mIndex === 0 ? 'disabled' : undefined,
         title: '往前排（先试它）',
         onclick: async () => {
           try { await api('/api/member/move', { route: pool.route, label: member.label, dir: -1 }); await loadState() }
@@ -466,7 +868,8 @@ function renderPool(pool, index, total) {
         },
       }),
       el('button', {
-        class: 'icon', text: '↓', disabled: mIndex === pool.members.length - 1 ? 'disabled' : undefined,
+        class: 'icon', text: '↓', 'aria-label': '往后排',
+        disabled: mIndex === pool.members.length - 1 ? 'disabled' : undefined,
         title: '往后排',
         onclick: async () => {
           try { await api('/api/member/move', { route: pool.route, label: member.label, dir: 1 }); await loadState() }
@@ -474,7 +877,7 @@ function renderPool(pool, index, total) {
         },
       }),
       el('button', {
-        class: 'icon', text: '检测',
+        text: '检测',
         title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
         onclick: async (event) => {
           const button = event.currentTarget
@@ -491,49 +894,73 @@ function renderPool(pool, index, total) {
         },
       }),
       el('button', {
-        class: 'icon', text: member.enabled ? '停用' : '启用',
+        text: member.enabled ? '停用' : '启用',
+        title: member.enabled ? '暂时不让它参与轮转，冷却和统计都保留' : '放回轮转',
         onclick: async () => {
           try { await api('/api/member/toggle', { route: pool.route, label: member.label, enabled: !member.enabled }); await loadState() }
           catch (e) { toast(e.message, true) }
         },
       }),
       el('button', {
-        class: 'icon danger', text: '移除', disabled: pool.members.length <= 1 ? 'disabled' : undefined,
+        class: 'danger', text: '移除',
+        disabled: pool.members.length <= 1 ? 'disabled' : undefined,
+        title: '从池里去掉（不影响服务商配置）',
         onclick: async () => {
-          if (!confirm(`从「${pool.displayName}」移除 ${member.label}？`)) return
+          const yes = await ask({
+            title: '移除成员',
+            body: `从「${pool.displayName}」移除 ${member.label}？`,
+            confirmLabel: '移除',
+            danger: true,
+          })
+          if (yes !== true) return
           try { await api('/api/member/remove', { route: pool.route, label: member.label }); toast('已移除'); await loadState() }
           catch (e) { toast(e.message, true) }
         },
       }),
     ])
 
-    tbody.append(el('tr', {}, [
-      el('td', { class: 'num', text: String(mIndex + 1) }),
+    const row = el('tr', {}, [
+      el('td', { class: 'num mono', text: String(mIndex + 1) }),
       el('td', {}, [
-        el('div', { text: member.label }),
-        el('div', { class: 'mono dim', text: capacityText(member) }),
+        el('div', { class: 'cell clip', title: member.label, text: member.label }),
+        el('div', { class: 'mono clip', title: capacityText(member), text: capacityText(member) }),
+        el('div', { class: 'mono clip', title: `${member.provider} / ${member.model}`, text: `${member.provider} / ${member.model}` }),
       ]),
-      el('td', {}, [
-        el('div', { class: 'mono dim', text: member.provider }),
-        el('div', { class: 'mono dim', text: member.model }),
-      ]),
-      effortCell,
       el('td', {}, [
         el('div', {}, [status]),
-        el('div', { class: 'mono dim', text: stats }),
+        stats === ''
+          ? document.createTextNode('')
+          : el('div', { class: 'mono clip', title: detail, text: stats }),
         member.cooling && member.lastMessage
-          ? el('div', { class: 'mono dim', title: member.lastMessage, text: member.lastMessage.slice(0, 80) })
+          ? el('div', {
+            class: 'mono clip clip-1',
+            title: member.lastMessage,
+            text: member.lastMessage.replace(/\s+/g, ' '),
+          })
           : document.createTextNode(''),
-        probeLine(member),
       ]),
-      el('td', {}, [actions]),
-    ]))
+      el('td', { class: 'ops' }, [effortControl, actions]),
+    ])
+    // 拖这一行就是拖这个成员：目标是同池里的另一个成员。
+    sortable(row, {
+      kind: `member:${pool.route}`,
+      key: member.label,
+      onDrop: async (from, to, side) => {
+        const to_index = indexAfterMove(pool.members.map(m => m.label), from, to, side)
+        if (to_index < 0) return
+        try {
+          await api('/api/member/move-to', { route: pool.route, label: from, to: to_index })
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    })
+    tbody.append(row)
   })
   table.append(tbody)
-  card.append(table)
+  card.append(el('div', { class: 'scroll' }, [table]))
 
   // 添加成员：服务商 → 模型
-  const providerSelect = el('select')
+  const providerSelect = el('select', { 'aria-label': '选服务商' })
   providerSelect.append(el('option', { value: '', text: '选服务商…' }))
   for (const item of candidates) {
     const label = item.name && item.name !== item.route ? `${item.name}（${item.route}）` : item.route
@@ -542,7 +969,7 @@ function renderPool(pool, index, total) {
   if (candidates.length === 0) {
     providerSelect.append(el('option', { value: '', text: '（还没读到服务商，点刷新）' }))
   }
-  const modelSelect = el('select')
+  const modelSelect = el('select', { 'aria-label': '选模型' })
   modelSelect.append(el('option', { value: '', text: '选模型…' }))
   const fillModels = (route) => {
     modelSelect.textContent = ''
@@ -556,18 +983,18 @@ function renderPool(pool, index, total) {
   }
   providerSelect.addEventListener('change', () => fillModels(providerSelect.value))
 
-  const modelInput = el('input', { type: 'text', placeholder: '模型名', style: 'display:none' })
+  const modelInput = el('input', { type: 'text', placeholder: '模型名', class: 'field', style: 'display:none', 'aria-label': '模型名' })
   modelSelect.addEventListener('change', () => {
     modelInput.style.display = modelSelect.value === '' && (candidateMap.get(providerSelect.value) || []).length === 0 ? '' : 'none'
   })
 
-  const addRow = el('div', { class: 'add' }, [
-    el('span', { class: 'dim', text: '加一个成员：' }),
+  const addRow = el('div', { class: 'foot' }, [
+    el('span', { class: 'note', text: '加成员：' }),
     providerSelect,
     modelSelect,
     modelInput,
     el('button', {
-      class: 'icon', text: '添加',
+      text: '添加',
       onclick: async () => {
         const provider = providerSelect.value
         const model = modelSelect.value || modelInput.value.trim()
@@ -581,10 +1008,12 @@ function renderPool(pool, index, total) {
       },
     }),
     el('span', { class: 'grow' }),
-    el('span', { class: 'dim', text: '对外模型：' }),
+    el('span', { class: 'note', text: '对外模型：' }),
     el('input', {
       type: 'text',
+      class: 'field',
       value: pool.model,
+      'aria-label': '对外模型编号',
       title: '池对外只暴露这一个模型编号；改了它，原来指向旧号的会话要重新选一次',
       onchange: async (event) => {
         const next = event.target.value.trim()
@@ -598,7 +1027,7 @@ function renderPool(pool, index, total) {
     }),
     dead > 0
       ? el('button', {
-        class: 'icon danger', text: `清理 ${dead} 个失效成员`,
+        class: 'danger', text: `清理 ${dead} 个失效成员`,
         title: '把指向已被删除的服务商的成员一次清出去',
         onclick: async () => {
           try {
@@ -611,6 +1040,21 @@ function renderPool(pool, index, total) {
       : document.createTextNode(''),
   ])
   card.append(addRow)
+  // 拖整张卡 = 挪整个号池。只在同一个壳子里排序；命中的是池子不是成员行。
+  sortable(card, {
+    kind: `pool:${pool.shell ?? pool.route}`,
+    key: pool.route,
+    skip: 'table',
+    onDrop: async (from, to, side) => {
+      const routes = (state.pools || []).map(item => item.route)
+      const to_index = indexAfterMove(routes, from, to, side)
+      if (to_index < 0) return
+      try {
+        await api('/api/pool/move-to', { route: from, to: to_index })
+        await loadState()
+      } catch (e) { toast(e.message, true) }
+    },
+  })
   return card
 }
 
@@ -621,19 +1065,25 @@ $('refresh').addEventListener('click', async () => {
 })
 
 $('create').addEventListener('click', async () => {
-  const name = prompt('新号池叫什么？（比如「个人用」「工作用」）', `号池 ${(state.pools || []).length + 1}`)
+  const name = await ask({
+    title: '新建号池',
+    body: '新号池叫什么？（比如「个人用」「工作用」）',
+    kind: 'prompt',
+    value: `号池 ${(state.pools || []).length + 1}`,
+    confirmLabel: '创建',
+  })
   if (name === null) return
   const from = (state.pools || [])[0]
   try {
     if (from !== undefined) {
-      const data = await api('/api/pool/create', { name: name.trim() || undefined, from: from.route })
+      const data = await api('/api/pool/create', { name: String(name).trim() || undefined, from: from.route })
       toast(`已新建「${data.result.displayName}」，成员从「${from.displayName}」复制过来`)
     } else {
       // 一个池都没有（刚装好）：拿第一个可用服务商的第一个模型起个头，成员进来再加。
       const seed = (candidates || []).find(item => (item.models || []).length > 0)
       if (seed === undefined) { toast('这台机器上还没有可用的服务商，先去配一个再回来建号池', true); return }
       const data = await api('/api/pool/create', {
-        name: name.trim() || undefined,
+        name: String(name).trim() || undefined,
         members: [{ provider: seed.route, model: seed.models[0].id }],
       })
       toast(`已新建「${data.result.displayName}」，进来再加成员`)
@@ -648,7 +1098,6 @@ setInterval(() => {
   loadState().catch(() => {})
 }, 10000)
 
-// 顶层 await 只能在 module 里用，这里显式包一层
 ;(async () => {
   await loadCandidates()
   await loadState()

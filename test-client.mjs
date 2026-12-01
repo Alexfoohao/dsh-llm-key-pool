@@ -154,6 +154,12 @@ const state = {
         {
           label: 'open-design-foooolare', provider: 'open-design-foooolare', model: 'deepseek-v4.1-flash',
           enabled: true, available: true, cooling: false, ready: true, okCount: 3, failCount: 0,
+          // 用量样本：入 12000 + 缓存读 48000 = 60000 输入，出 3000；
+          // 缓存率 48000/60000 = 80%；首字 820ms；吐 3000 token 用 2.4s = 1250 tok/s。
+          usage: {
+            input: 12000, output: 3000, cacheRead: 48000, cacheWrite: 0,
+            requests: 3, firstChunkMs: 820, decodeMs: 2400, decodeTokens: 3000,
+          },
           reasoningEfforts: ['low', 'medium'], reasoningEffort: 'low',
           capacity: { contextWindow: 1048576, maxTokens: 8192, input: ['text', 'image'] },
         },
@@ -284,10 +290,54 @@ check('展开后能看到成员', expanded.includes('open-design-foooolare'), ex
 check('冷却显示剩余时间', expanded.includes('52 分'), expanded.slice(0, 400))
 check('容量显示上下文与输出', expanded.includes('上下文 1M') && expanded.includes('输出 8K'), expanded.slice(0, 500))
 check('容量显示输入类型', expanded.includes('文本/图片'), expanded.slice(0, 500))
-check('统计显示成功次数', expanded.includes('成功 3'), expanded.slice(0, 500))
+// 统计行只留四项：冷缺（在状态那行）、消耗 token、延迟、缓存率。
+// 入出明细、吐字速度、成功/失败次数都进悬停提示，不占正文。
+const usageNode = findAll(tree, node => typeof node.props?.title === 'string' && node.props.title.includes('3 次成功'))[0]
+check('成功次数进悬停提示', usageNode !== undefined)
+check('统计显示消耗 token', expanded.includes('消耗 61.5K'), expanded.slice(0, 600))
+check('统计显示缓存率', expanded.includes('缓存 80%'), expanded.slice(0, 600))
+check('统计显示首字延迟', expanded.includes('首字 0.8s'), expanded.slice(0, 600))
+check('正文不再塞入出明细', !expanded.includes('入 58.6K'), expanded.slice(0, 600))
+check('正文不再塞吐字速度', !expanded.includes('tok/s'), expanded.slice(0, 600))
+if (usageNode !== undefined) {
+  check('悬停提示里有入出明细', usageNode.props.title.includes('入 58.6K / 出 2.9K'), usageNode.props.title)
+  check('悬停提示里有吐字速度', usageNode.props.title.includes('1250 tok/s'), usageNode.props.title)
+}
+check('没有用量时不写 0', !expanded.includes('消耗 0'), expanded.slice(0, 600))
 check('失败原因可见', expanded.includes('insufficient_balance') || expanded.includes('quota'), expanded.slice(0, 600))
 check('被删的服务商标出来', expanded.includes('服务商已删除'), expanded.slice(0, 600))
 check('找到收起箭头', findButton(tree, '▾') !== undefined)
+
+// 拖动排序：成员行和池卡都该是 draggable，并且挂上了拖拽处理
+const draggableRows = findAll(tree, node => node.type === 'tr' && node.props?.draggable === true)
+check('成员行可拖', draggableRows.length === 3, `draggable tr = ${draggableRows.length}`)
+check('成员行有 dragstart', draggableRows.every(node => typeof node.props.onDragStart === 'function'))
+const draggableCards = findAll(tree, node => node.type === 'div' && node.props?.draggable === true)
+check('池卡可拖', draggableCards.length >= 2, `draggable div = ${draggableCards.length}`)
+if (draggableRows.length > 0) {
+  // 拖第一行到第三行下半区：应该调 move-to，把 a1 挪到末位。
+  const callsBefore = calls.length
+  draggableRows[0].props.onDragStart({
+    target: { closest: () => null }, stopPropagation: () => {}, dataTransfer: { setData: () => {} },
+  })
+  const third = draggableRows[2]
+  const rect = { top: 0, height: 40 }
+  third.props.onDragOver({
+    preventDefault: () => {}, stopPropagation: () => {},
+    clientY: 39, currentTarget: { getBoundingClientRect: () => rect },
+  })
+  await third.props.onDrop({
+    preventDefault: () => {}, stopPropagation: () => {},
+    clientY: 39, currentTarget: { getBoundingClientRect: () => rect },
+  })
+  const moveCall = calls.slice(callsBefore).find(call => String(call.url).includes('/api/member/move-to'))
+  check('拖动后调了 move-to', moveCall !== undefined)
+  if (moveCall !== undefined) {
+    const body = JSON.parse(moveCall.body)
+    check('move-to 带上被拖的成员', body.label === 'open-design-foooolare', moveCall.body)
+    check('move-to 算对了目标位置', body.to === 2, moveCall.body)
+  }
+}
 
 // 对外模型号可改：展开后有个输入框带着当前号
 const modelInput = findAll(tree, node => node.type === 'input' && node.props.value === 'deepseek-v4.1-flash')[0]
@@ -379,13 +429,16 @@ if (probeButton !== undefined) {
   }
 }
 
-// 探针结论渲染：state 挂上 ok / fail 两种结论后要看得见
+// 探针结论不再回显在表格里：检测结果只体现在状态列本身（可用 / 冷却），
+// 那一行小字已经去掉。这里断言它确实不出现，防止以后又被加回来。
 state.pools[0].members[0].probe = { status: 'ok', at: Date.now(), elapsedMs: 1234, sample: 'pong' }
 state.pools[0].members[1].probe = { status: 'fail', at: Date.now(), kind: 'quota', code: 'QUOTA', message: '还是用尽' }
 tree = render(Component)
 const probeTextAll = textsOf(tree).join(' ')
-check('渲染检测通过结论', probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
-check('渲染检测未恢复结论', probeTextAll.includes('检测未恢复'), probeTextAll.slice(0, 600))
+check('不再渲染检测通过小字', !probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
+check('不再渲染检测未恢复小字', !probeTextAll.includes('检测未恢复'), probeTextAll.slice(0, 600))
+check('不再回显探针样本', !probeTextAll.includes('pong'), probeTextAll.slice(0, 600))
+check('检测结论仍留在数据里', state.pools[0].members[0].probe.status === 'ok')
 
 // ---- 服务商下拉 ----
 const selects = findAll(tree, node => node.type === 'select')

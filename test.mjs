@@ -614,6 +614,93 @@ async function mountPlugin(config, inners, extra = {}) {
   await new Promise(resolve => setTimeout(resolve, 100))
 }
 
+// 3o2. 拖动排序（move-to）+ 用量统计 + 宿主主题：面板要能拿到这三样
+{
+  const port = 4178
+  const withUsage = fakeInner(async function* () {
+    // 等一下再吐首个 chunk：首字延迟要有非零的实测值，不能是 0。
+    await new Promise(resolve => setTimeout(resolve, 20))
+    yield { type: 'text-delta', index: 0, text: 'hi' }
+    // 上游在最后给一份 usage 块：插件要把它折成面板上的「消耗 / 缓存 / 首字 / 速度」
+    yield { type: 'usage', usage: { inputTokens: 600, outputTokens: 60, cacheReadTokens: 540 } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [
+        { label: 'a1', provider: 'a', model: 'm' },
+        { label: 'a2', provider: 'a', model: 'm' },
+        { label: 'a3', provider: 'a', model: 'm' },
+      ],
+      panelPort: port,
+      panelEnabled: true,
+    },
+    { a: withUsage },
+  )
+  await new Promise(resolve => setTimeout(resolve, 300))
+  const base = `http://127.0.0.1:${port}`
+  const post = (path, body) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const readState = async () => (await (await fetch(`${base}/api/state`)).json())
+  const labels = async () => (await readState()).pools[0].members.map(member => member.label)
+
+  eq('拖动排序/初始顺序', (await labels()).join(','), 'a1,a2,a3')
+  const moved = await (await post('/api/member/move-to', { route: 'pool', label: 'a3', to: 0 })).json()
+  eq('拖动排序/成员挪到第一位', moved.result.moved, true)
+  eq('拖动排序/挪完的顺序', (await labels()).join(','), 'a3,a1,a2')
+  const same = await (await post('/api/member/move-to', { route: 'pool', label: 'a3', to: 0 })).json()
+  eq('拖动排序/原位不动就返回 moved:false', same.result.moved, false)
+  const clamp = await (await post('/api/member/move-to', { route: 'pool', label: 'a3', to: 99 })).json()
+  eq('拖动排序/越界夹到末位', clamp.result.index, 2)
+  eq('拖动排序/夹紧后的顺序', (await labels()).join(','), 'a1,a2,a3')
+  const back = await (await post('/api/member/move-to', { route: 'pool', label: 'a1', to: 1 })).json()
+  eq('拖动排序/往后挪一位', back.result.index, 1)
+  eq('拖动排序/往后挪一位的顺序', (await labels()).join(','), 'a2,a1,a3')
+  const nope = await post('/api/member/move-to', { route: 'pool', label: '没有这个', to: 0 })
+  eq('拖动排序/成员不存在返回 400', nope.status, 400)
+
+  // 池级排序
+  await post('/api/pool/create', { name: '第二个', from: 'pool' })
+  const routes = async () => (await readState()).pools.map(pool => pool.route)
+  const before = await routes()
+  eq('拖动排序/现在两个池', before.length, 2)
+  const poolMove = await (await post('/api/pool/move-to', { route: before[1], to: 0 })).json()
+  eq('拖动排序/池挪到最前', poolMove.result.moved, true)
+  eq('拖动排序/池的新顺序', (await routes())[0], before[1])
+  const poolClamp = await (await post('/api/pool/move-to', { route: before[1], to: 99 })).json()
+  eq('拖动排序/池越界夹到末位', poolClamp.result.index, 1)
+
+  // 用量统计：跑一次真实 stream，usage 应该落到成员的 snapshot 里
+  const chunks = await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('用量/这一轮跑通', textOf(chunks), 'hi')
+  check('用量/usage 块原样转发给上层', chunks.some(chunk => chunk.type === 'usage'))
+  const poolState = (await readState()).pools[0]
+  const used = poolState.members.find(member => member.usage !== undefined)
+  check('用量/成员上带 usage', used !== undefined)
+  if (used !== undefined) {
+    eq('用量/输入（不含缓存）', used.usage.input, 600)
+    eq('用量/输出', used.usage.output, 60)
+    eq('用量/缓存读取', used.usage.cacheRead, 540)
+    eq('用量/成功次数', used.usage.requests, 1)
+    check('用量/记了首字延迟', typeof used.usage.firstChunkMs === 'number')
+    check('用量/没有缓存写入就不写 0', used.usage.cacheWrite === undefined)
+  }
+  // 没跑过的成员不该凭空出现一串 0
+  check('用量/没跑过的成员没有 usage', poolState.members.slice(1).every(member => member.usage === undefined))
+
+  // 宿主主题：读不到 state.json 也得给出 known:false，不能报错
+  const theme = (await readState()).theme
+  check('主题/状态里带 theme 字段', theme !== undefined && typeof theme === 'object')
+  check('主题/读不到时给 known:false 或读到给 known:true', typeof theme.known === 'boolean')
+
+  dispose()
+  await new Promise(resolve => setTimeout(resolve, 100))
+}
+
 // 3p. 服务商被删掉之后：成员标成「已删除」，轮转直接跳过它，能一键清出去
 {
   const { registered, tools } = await mountPlugin(

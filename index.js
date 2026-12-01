@@ -59,6 +59,37 @@ const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
  */
 const CONTENT_CHUNKS = new Set(['block-start', 'text-delta', 'reasoning-delta', 'tool-call-delta', 'block-end'])
 
+/**
+ * 把上游报的 usage 块和本地测到的时刻，折算成一行统计给 recordUsage。
+ * 上游字段名照 DSH 的 TokenUsage：inputTokens / outputTokens / cacheReadTokens /
+ * cacheWriteTokens；也兼容 uncachedInputTokens 那种已扣缓存的写法。
+ * 没有任何 token 数时返回 undefined —— 宁可不显示，也不要在界面上写 0。
+ */
+function usageSample(usage, startedAt, firstChunkAt, endedAt) {
+  if (usage === undefined || usage === null) return undefined
+  const pick = (...names) => {
+    for (const name of names) {
+      const value = usage[name]
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+    }
+    return 0
+  }
+  const input = pick('inputTokens', 'uncachedInputTokens', 'promptTokens', 'prompt_tokens')
+  const output = pick('outputTokens', 'completionTokens', 'completion_tokens')
+  const cacheRead = pick('cacheReadTokens', 'cachedInputTokens', 'cache_read_input_tokens')
+  const cacheWrite = pick('cacheWriteTokens', 'cache_creation_input_tokens')
+  if (input + output + cacheRead + cacheWrite === 0) return undefined
+  const sample = { input, output, cacheRead, cacheWrite }
+  // 生成速度只按"第一个字之后吐了多少"，输入处理时间不算进去。
+  if (output > 0 && firstChunkAt > 0 && endedAt > firstChunkAt) {
+    sample.decodeTokens = output
+    sample.decodeMs = endedAt - firstChunkAt
+  }
+  // 首字延迟从发请求算到第一个内容块；一个字都没出来的那次没有意义，不记。
+  if (firstChunkAt > 0) sample.firstChunkMs = firstChunkAt - startedAt
+  return sample
+}
+
 /** 各类失败的默认冷却时长（毫秒）。 */
 const DEFAULT_COOLDOWN_MS = {
   weekly: 7 * 24 * 60 * 60 * 1000,
@@ -359,6 +390,78 @@ export function resolveConfig(config = {}) {
     reseed: config.reseed === true,
     panelPort: Math.trunc(asPositiveNumber(config.panelPort, DEFAULT_PANEL_PORT)),
     panelEnabled: config.panelEnabled !== false,
+  }
+}
+
+/** 内置主题表：与 DS Bot 自己的 THEMES 一一对应。
+ *  独立面板没有宿主页面，读不到 --bt-*，所以把宿主选中的那套颜色抄过来自己上色，
+ *  保证"设置页里那块"和"独立面板"看起来是同一个产品。 */
+const HOST_THEMES = {
+  deepseek: {
+    light: { bg: '#fcfcfc', sidebar: '#f7f7f7', bubble: '#eeeeee', card: '#ffffff', text: '#141414', accent: '#4d6bfe' },
+    dark: { bg: '#141414', sidebar: '#1b1b1b', bubble: '#262626', card: '#1f1f1f', text: '#f2f2f2', accent: '#4d6bfe' },
+  },
+  mono: {
+    light: { bg: '#ffffff', sidebar: '#f9f9f9', bubble: '#f0f0f0', card: '#ffffff', text: '#0d0d0d', accent: '#0d0d0d' },
+    dark: { bg: '#0f0f0f', sidebar: '#171717', bubble: '#242424', card: '#1c1c1c', text: '#f4f4f4', accent: '#f4f4f4' },
+  },
+  paper: {
+    light: { bg: '#faf9f5', sidebar: '#f3f0e8', bubble: '#ebe7dc', card: '#ffffff', text: '#1f1e1b', accent: '#d97757' },
+    dark: { bg: '#1f1e1b', sidebar: '#262521', bubble: '#34322d', card: '#2a2925', text: '#f3f0e8', accent: '#e08a6d' },
+  },
+  moonlight: {
+    light: { bg: '#f7f9fc', sidebar: '#eef2f8', bubble: '#e5ebf5', card: '#ffffff', text: '#121826', accent: '#1e86ff' },
+    dark: { bg: '#0b1020', sidebar: '#10172a', bubble: '#1a2340', card: '#141c33', text: '#e8edf7', accent: '#4f9dff' },
+  },
+  fei: {
+    light: { bg: '#faf6ee', sidebar: '#f3ede2', bubble: '#efe8db', card: '#fdfbf7', text: '#211f1b', accent: '#1e8294' },
+    dark: { bg: '#1d1c19', sidebar: '#23221e', bubble: '#2d2b26', card: '#27251f', text: '#f2ede3', accent: '#3fa9ba' },
+  },
+}
+
+/**
+ * 读宿主的主题：DS Bot 存在 bot/state.json 的 prefs 里 —— theme 是主题 id（内置的
+ * 那几个，或者用户自建的 my-xxx），accent 是用户单独挑的强调色，appearance.mode
+ * 是 light/dark（没有就是跟随系统）。
+ * 读不到就返回空对象，面板退回自己那两套默认，绝不因为读不到就白屏。
+ */
+function hostAppearance() {
+  try {
+    const statePath = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'bot', 'state.json')
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
+    const prefs = parsed?.prefs
+    if (prefs === null || typeof prefs !== 'object') return { known: false }
+    const themes = { ...HOST_THEMES }
+    // 用户自建主题：prefs.themes 里的 my-xxx，字段和内置的一样。
+    if (prefs.themes !== null && typeof prefs.themes === 'object') {
+      for (const [id, theme] of Object.entries(prefs.themes)) {
+        if (typeof id === 'string' && id.startsWith('my-') && theme !== null && typeof theme === 'object') {
+          themes[id] = theme
+        }
+      }
+    }
+    const id = typeof prefs.theme === 'string' && themes[prefs.theme] !== undefined ? prefs.theme : 'deepseek'
+    const theme = themes[id]
+    const accent = typeof prefs.accent === 'string' && /^#[0-9a-f]{6}$/i.test(prefs.accent) ? prefs.accent : undefined
+    const mode = prefs.appearance?.mode === 'dark' || prefs.appearance?.mode === 'light'
+      ? prefs.appearance.mode
+      : 'system'
+    const pick = side => {
+      const from = theme?.[side]
+      if (from === null || typeof from !== 'object') return undefined
+      const out = {}
+      for (const key of ['bg', 'sidebar', 'bubble', 'card', 'text']) {
+        if (typeof from[key] === 'string') out[key] = from[key]
+      }
+      const own = typeof from.accent === 'string' ? from.accent : undefined
+      // 用户单独挑的强调色优先于主题自带的那一个。
+      if (accent !== undefined) out.accent = accent
+      else if (own !== undefined) out.accent = own
+      return Object.keys(out).length === 0 ? undefined : out
+    }
+    return { known: true, id, mode, light: pick('light'), dark: pick('dark') }
+  } catch {
+    return { known: false }
   }
 }
 
@@ -669,6 +772,10 @@ class KeyPoolAdapter {
       let emitted = false
       const deferred = []
       let failure
+      // 用量采样：usage 块（上游报的 token 账）、首个内容块时刻、生成结束时刻。
+      const startedAt = Date.now()
+      let firstChunkAt = 0
+      let usageBlock
 
       try {
         const prepared = typeof inner.prepareCall === 'function'
@@ -684,12 +791,21 @@ class KeyPoolAdapter {
               break
             }
             this.plugin.markHealthy(pool, member)
+            this.plugin.recordUsage(pool, member, usageSample(usageBlock, startedAt, firstChunkAt, Date.now()))
             for (const item of deferred) yield item
             yield chunk
             return
           }
+          if (chunk?.type === 'usage') {
+            // 有的上游分多段报 usage（先是输入，后是输出），后到的覆盖先到的，
+            // 但缺的桶要继承前一次的，不能把已经报过的输入量清零。
+            usageBlock = { ...(usageBlock ?? {}), ...(chunk.usage ?? {}) }
+            deferred.push(chunk)
+            continue
+          }
           if (CONTENT_CHUNKS.has(chunk?.type)) {
             emitted = true
+            if (firstChunkAt === 0) firstChunkAt = Date.now()
             for (const item of deferred) yield item
             deferred.length = 0
             yield chunk
@@ -703,6 +819,8 @@ class KeyPoolAdapter {
           code: typeof error?.code === 'string' ? error.code : 'TRANSPORT',
         }
       }
+      // 失败的那次上游照样扣了 token：有 usage 就记上，不然统计只会少算。
+      this.plugin.recordUsage(pool, member, usageSample(usageBlock, startedAt, firstChunkAt, Date.now()))
 
       if (failure === undefined) {
         // 流结束了却没有 finish：按传输截断处理，和 dsh 自己的分类一致。
@@ -1200,6 +1318,33 @@ export function apply(ctx, rawConfig = {}) {
       if (wasBlocked) writeState(config.statePath, state)
     },
     /**
+     * 记一次请求的用量：token、缓存命中、首字延迟、生成速度。
+     * 流真的跑完才调（成功和失败都算）：失败那次上游照样扣了 token，
+     * 不记就少算钱。累加值跟着冷却记录一起存在同一个 group 里。
+     */
+    recordUsage(pool, member, sample) {
+      if (sample === undefined) return
+      const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
+      const group = groupKeyOf(pool, member)
+      const previous = state.groups[group] ?? {}
+      const before = previous.stats ?? {}
+      const stats = {
+        input: num(before.input) + num(sample.input),
+        output: num(before.output) + num(sample.output),
+        cacheRead: num(before.cacheRead) + num(sample.cacheRead),
+        cacheWrite: num(before.cacheWrite) + num(sample.cacheWrite),
+        requests: num(before.requests) + 1,
+        // 速度与首字延迟只留最近一次的样本：历史平均会把"刚换号"的当下表现冲淡，
+        // 而用户看这一栏正是想判断"这个号现在快不快"。
+        ...(num(sample.decodeMs) > 0 && num(sample.decodeTokens) > 0
+          ? { decodeMs: num(sample.decodeMs), decodeTokens: num(sample.decodeTokens) }
+          : {}),
+        ...(num(sample.firstChunkMs) > 0 ? { firstChunkMs: num(sample.firstChunkMs) } : {}),
+      }
+      state.groups[group] = { ...previous, stats }
+      writeState(config.statePath, state)
+    },
+    /**
      * 手动检测一个成员「现在到底通不通」。和正式请求走同一个内部适配器，但：
      *  - 不读冷却表 —— 被冷却的成员也能被点醒；
      *  - 不带思考档位 —— 避开「未声明档位却被派 high」这类和额度无关的失败；
@@ -1364,6 +1509,24 @@ export function apply(ctx, rawConfig = {}) {
           : (Array.isArray(capacity.reasoning?.efforts) ? 'declared' : 'undeclared')
         const probe = plugin.probeResult(pool, member)
         if (probe !== undefined) row.probe = probe
+        // 用量：累计 token、累计缓存、最近一次的速度与首字延迟。没跑过就不给字段，
+        // 界面据此显示 —，不写 0。
+        const stats = entry.stats
+        if (stats !== undefined && typeof stats === 'object') {
+          const usage = {}
+          if (typeof stats.input === 'number' && stats.input > 0) usage.input = stats.input
+          if (typeof stats.output === 'number' && stats.output > 0) usage.output = stats.output
+          if (typeof stats.cacheRead === 'number' && stats.cacheRead > 0) usage.cacheRead = stats.cacheRead
+          if (typeof stats.cacheWrite === 'number' && stats.cacheWrite > 0) usage.cacheWrite = stats.cacheWrite
+          if (typeof stats.requests === 'number' && stats.requests > 0) usage.requests = stats.requests
+          if (typeof stats.firstChunkMs === 'number' && stats.firstChunkMs > 0) usage.firstChunkMs = stats.firstChunkMs
+          if (typeof stats.decodeMs === 'number' && stats.decodeMs > 0
+            && typeof stats.decodeTokens === 'number' && stats.decodeTokens > 0) {
+            usage.decodeMs = stats.decodeMs
+            usage.decodeTokens = stats.decodeTokens
+          }
+          if (Object.keys(usage).length > 0) row.usage = usage
+        }
         return row
       })
     },
@@ -1659,6 +1822,31 @@ export function apply(ctx, rawConfig = {}) {
       persist()
       return { route, moved: true }
     },
+    /** 把成员挪到指定的第几位（0 起）。拖动排序用这一条，比连点上/下移稳。 */
+    moveMemberTo(route, label, toIndex) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const index = pool.members.findIndex(member => member.label === label)
+      if (index < 0) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const target = Math.max(0, Math.min(pool.members.length - 1, Math.trunc(Number(toIndex))))
+      if (!Number.isFinite(target) || target === index) return { route, moved: false, index }
+      const [moved] = pool.members.splice(index, 1)
+      pool.members.splice(target, 0, moved)
+      persist()
+      return { route, moved: true, index: target }
+    },
+    /** 把整个号池挪到列表的第几位（0 起），拖动池子排序用。 */
+    movePoolTo(route, toIndex) {
+      const index = pools.findIndex(pool => pool.route === route)
+      if (index < 0) throw new Error(`没有号池 "${route}"`)
+      const target = Math.max(0, Math.min(pools.length - 1, Math.trunc(Number(toIndex))))
+      if (!Number.isFinite(target) || target === index) return { route, moved: false, index }
+      const [moved] = pools.splice(index, 1)
+      pools.splice(target, 0, moved)
+      persist()
+      syncRoutes()
+      return { route, moved: true, index: target }
+    },
     toggleMember(route, label, enabled) {
       const pool = poolOf(route)
       if (pool === undefined) throw new Error(`没有号池 "${route}"`)
@@ -1891,6 +2079,8 @@ export function apply(ctx, rawConfig = {}) {
         registered: registeredRoutes,
         blocked: [...blocked.entries()].map(([route, why]) => ({ route, why })),
         syncError: lastSyncError ?? null,
+        // 宿主现在用的是哪套主题（含深浅），独立面板照着它上色。读不到就是 known:false。
+        theme: hostAppearance(),
         pools: plugin.snapshotAll(),
       })
       return
@@ -2010,6 +2200,12 @@ export function apply(ctx, rawConfig = {}) {
           return
         case '/api/member/move':
           sendJson(res, 200, { ok: true, result: ops.moveMember(String(body.route ?? ''), String(body.label ?? ''), Number(body.dir) < 0 ? -1 : 1) })
+          return
+        case '/api/member/move-to':
+          sendJson(res, 200, { ok: true, result: ops.moveMemberTo(String(body.route ?? ''), String(body.label ?? ''), body.to) })
+          return
+        case '/api/pool/move-to':
+          sendJson(res, 200, { ok: true, result: ops.movePoolTo(String(body.route ?? ''), body.to) })
           return
         case '/api/member/toggle':
           sendJson(res, 200, { ok: true, result: ops.toggleMember(String(body.route ?? ''), String(body.label ?? ''), body.enabled !== false) })
