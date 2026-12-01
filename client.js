@@ -79,6 +79,20 @@ window.__ModuleLoader__.load({
 .klp-card-head.klp-has-body{border-bottom:.5px solid var(--klp-line-weak)}
 /* 卡片头右侧那组操作：自己一行、靠右，挤的时候整组换行。 */
 .klp-head-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+/* 池级汇总带：一行看完"这个池今天烧了多少、命中多少、稳不稳"。收起状态也显示。 */
+.klp-summary{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:9px 14px;font-size:12.5px;line-height:18px;color:var(--klp-ink3);min-width:0}
+.klp-card-head:not(.klp-has-body)+.klp-summary{border-top:.5px solid var(--klp-line-weak)}
+.klp-sum-item{display:inline-flex;align-items:baseline;gap:5px;white-space:nowrap}
+.klp-sum-key{color:var(--klp-ink-cap);font-size:11.5px}
+.klp-sum-val{color:var(--klp-ink);font-variant-numeric:tabular-nums}
+.klp-sum-val.klp-dim{color:var(--klp-ink3)}
+.klp-spark{display:block;flex:none}
+.klp-spark rect{fill:var(--klp-accent);opacity:.55}
+.klp-spark rect.klp-hot{opacity:1}
+.klp-causes{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.klp-cause{display:inline-flex;align-items:baseline;gap:3px;font-size:11.5px;color:var(--klp-ink3)}
+.klp-cause b{font-weight:500;color:var(--klp-ink2);font-variant-numeric:tabular-nums}
+.klp-cause-sep{color:var(--klp-ink-cap);font-size:11.5px;margin:0 2px}
 .klp-name{flex:none;height:26px;min-width:110px;max-width:240px;padding:0 8px;border:1px solid transparent;border-radius:var(--klp-r2);background:transparent;color:var(--klp-ink);font-family:inherit;font-size:14px;font-weight:600;outline:none;transition:background-color .12s ease,border-color .12s ease}
 .klp-name:hover{border-color:var(--klp-line)}
 .klp-name:focus{border-color:var(--klp-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--klp-accent) 22%,transparent)}
@@ -269,6 +283,122 @@ window.__ModuleLoader__.load({
       if (value >= 1048576) return `${Math.round(value / 104857.6) / 10}M`.replace('.0M', 'M')
       if (value >= 1024) return `${Math.round(value / 102.4) / 10}K`.replace('.0K', 'K')
       return String(value)
+    }
+
+    /** 一份统计（成员或池级）折算成界面要的几样数；全空返回 null。 */
+    function figures(usage) {
+      if (usage === undefined || usage === null) return null
+      const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+      const input = num(usage.input)
+      const cacheRead = num(usage.cacheRead)
+      const cacheWrite = num(usage.cacheWrite)
+      const output = num(usage.output)
+      const promptTokens = input + cacheRead + cacheWrite
+      const ok = num(usage.ok)
+      const fail = num(usage.fail)
+      return {
+        promptTokens,
+        output,
+        total: promptTokens + output,
+        rate: promptTokens > 0 ? cacheRead / promptTokens * 100 : 0,
+        ok,
+        fail,
+        requests: num(usage.requests),
+        successRate: ok + fail > 0 ? ok / (ok + fail) * 100 : 0,
+      }
+    }
+
+    /**
+     * 24 小时直方：一根根细柱，高度按 token 量归一化。
+     * 没有数据的钟点保留 1px 底线，"这条线今天什么时候在干活"就看得出来。
+     */
+    function sparkline(series) {
+      if (!Array.isArray(series) || series.length === 0) return null
+      const width = 96
+      const height = 20
+      const barWidth = width / series.length
+      const peak = Math.max.apply(null, series.map(point => point.in + point.out).concat([1]))
+      const rects = series.map((point, index) => {
+        const total = point.in + point.out
+        const ratio = total / peak
+        const barHeight = total === 0 ? 1 : Math.max(2, Math.round(ratio * height))
+        return h('rect', {
+          key: `b${index}`,
+          x: index * barWidth + 0.5,
+          y: height - barHeight,
+          width: Math.max(1, barWidth - 1),
+          height: barHeight,
+          rx: 1,
+          className: ratio > 0.6 ? 'klp-hot' : undefined,
+        })
+      })
+      return h('svg', {
+        className: 'klp-spark',
+        width,
+        height,
+        viewBox: `0 0 ${width} ${height}`,
+        role: 'img',
+        'aria-label': '最近 24 小时的 token 用量',
+      }, h('title', null, `最近 24 小时：峰值 ${fmtTokens(peak)} token/小时`), rects)
+    }
+
+    /**
+     * 池级汇总带。收起状态也显示 —— 收起时更需要这一行：不用展开就知道
+     * 这个池今天烧了多少、缓存命不命、稳不稳、失败都败在哪。
+     */
+    function summaryBand(pool) {
+      const usage = figures(pool.usage)
+      const today = figures(pool.today)
+      const causes = pool.causes === undefined ? [] : Object.entries(pool.causes)
+      const nodes = []
+
+      if (today !== null && today.total > 0) {
+        nodes.push(h('span', { key: 'today', className: 'klp-sum-item' },
+          h('span', { className: 'klp-sum-key' }, '今日'),
+          h('span', { className: 'klp-sum-val' }, fmtTokens(today.total))))
+      }
+      if (usage !== null && usage.total > 0) {
+        nodes.push(h('span', {
+          key: 'total',
+          className: 'klp-sum-item',
+          title: '从装上这个版本起累计；入与出都算在内',
+        },
+        h('span', { className: 'klp-sum-key' }, '累计'),
+        h('span', { className: 'klp-sum-val klp-dim' }, fmtTokens(usage.total))))
+      }
+      if (usage !== null && usage.promptTokens > 0) {
+        nodes.push(h('span', {
+          key: 'cache',
+          className: 'klp-sum-item',
+          title: '缓存命中率 = 命中缓存的输入 / 全部输入。越高越省钱',
+        },
+        h('span', { className: 'klp-sum-key' }, '缓存'),
+        h('span', { className: 'klp-sum-val' }, `${roundPct(usage.rate)}%`)))
+      }
+      if (usage !== null && usage.ok + usage.fail > 0) {
+        const rate = usage.successRate
+        nodes.push(h('span', {
+          key: 'ok',
+          className: 'klp-sum-item',
+          title: `累计 ${usage.ok} 次成功 / ${usage.fail} 次失败`,
+        },
+        h('span', { className: 'klp-sum-key' }, '成功'),
+        h('span', { className: `klp-sum-val${rate >= 90 ? '' : ' klp-tone-bad'}` }, `${roundPct(rate)}%`)))
+      }
+      if (causes.length > 0) {
+        // 只列前两类：额度类和中转类通常占绝大多数，列全反而看不清。
+        const items = []
+        causes.slice(0, 2).forEach(([kind, count], order) => {
+          if (order > 0) items.push(h('span', { key: 'sep', className: 'klp-cause-sep' }, '·'))
+          items.push(h('span', { key: `c-${kind}`, className: 'klp-cause' },
+            `${REASONS[kind] || kind} `,
+            h('b', null, String(count))))
+        })
+        nodes.push(h('span', { key: 'causes', className: 'klp-cause' },
+          h('span', { className: 'klp-sum-key' }, '失败'), items))
+      }
+      if (nodes.length === 0) return null
+      return h('div', { className: 'klp-summary' }, nodes)
     }
 
     /**
@@ -583,7 +713,9 @@ window.__ModuleLoader__.load({
 
       if (!open) {
         // 收起时把失效成员直接写出来，否则用户永远不知道池子里还挂着已删除的服务商。
+        const foldedBand = summaryBand(pool)
         return h('div', Object.assign({ className: cardClass }, cardDrag), head,
+          foldedBand,
           dead > 0
             ? h('div', { className: 'klp-foot', style: { borderTop: 0, paddingTop: 0 } },
               h('p', { className: 'klp-err' },
@@ -604,7 +736,14 @@ window.__ModuleLoader__.load({
         // 统计只留用户真正会看的三样：冷却（已在状态那一行）、消耗 token、
         // 延迟与缓存率。入出明细、吐字速度和成功/失败次数都塞进悬停提示。
         const usage = usageText(member)
-        const usageTip = [usageDetail(member), `${member.okCount} 次成功 · ${member.failCount} 次失败`]
+        // 成败次数以成员上的 okCount / failCount 为准（那是逐次累加的），
+        // usage 里的 ok/fail 是同一份数据的另一条路径，缺了也不影响这一行。
+        const okCount = typeof member.okCount === 'number' ? member.okCount : 0
+        const failCount = typeof member.failCount === 'number' ? member.failCount : 0
+        const successText = okCount + failCount === 0
+          ? ''
+          : `成功率 ${roundPct(okCount / (okCount + failCount) * 100)}%（${okCount} 次成功 / ${failCount} 次失败）`
+        const usageTip = [usageDetail(member), successText]
           .filter(text => text !== '').join('\n')
 
         // 这个成员声明了哪些思考档位；没声明就显示 —，别给一个选了会失败的框。
@@ -659,6 +798,10 @@ window.__ModuleLoader__.load({
             usage === ''
               ? null
               : h('div', { className: 'klp-mono klp-clip', title: usageTip }, usage),
+            // 最近 24 小时直方：这条线什么时候在干活、量有多大，一眼看完。
+            member.series === undefined
+              ? null
+              : h('div', { className: 'klp-mono', style: { marginTop: 4 } }, sparkline(member.series)),
             // 原始报错留一行（悬停看全文）：翻成「额度用尽」之后，排查时还得看得到
             // 上游到底回了哪个码。
             member.cooling && member.lastMessage
@@ -710,6 +853,7 @@ window.__ModuleLoader__.load({
 
       return h('div', Object.assign({ className: cardClass }, cardDrag),
         head,
+        summaryBand(pool),
         h('div', { className: 'klp-scroll' }, table),
         h('div', { className: 'klp-foot' },
           h(AddMember, {

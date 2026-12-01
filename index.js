@@ -90,8 +90,140 @@ function usageSample(usage, startedAt, firstChunkAt, endedAt) {
   return sample
 }
 
-/** 各类失败的默认冷却时长（毫秒）。 */
-const DEFAULT_COOLDOWN_MS = {
+// ---------- 统计口径 ----------
+
+/**
+ * 本地日期键 YYYY-MM-DD。用本地时区而不是 UTC：用户看"今天消耗了多少"，
+ * 指的是他这边的今天。UTC 会让凌晨八点前的那一段算到前一天去。
+ */
+function dayKey(at = Date.now()) {
+  const date = new Date(at)
+  const pad = value => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+/** 小时槽键：epoch 小时序号。24 格就是最近 24 小时，天然对齐，不用记起始时刻。 */
+function hourKey(at = Date.now()) {
+  return Math.floor(at / 3_600_000)
+}
+
+/** 24 小时直方保留几格。 */
+const BUCKET_HOURS = 24
+
+/**
+ * 一份干净的空统计。所有计数都从 0 起，界面据此判断"这条线还没跑过"，
+ * 而不是拿 undefined 去猜。
+ */
+function blankStats() {
+  return {
+    // 累计（从装上那天起）
+    requests: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    ok: 0,
+    fail: 0,
+    // 最近一次的速度与首字延迟：历史平均会把"刚换号"的当下表现冲淡
+    firstChunkMs: 0,
+    decodeMs: 0,
+    decodeTokens: 0,
+    // 今日（按本地日期滚动，跨天自动归零）
+    day: '',
+    today: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ok: 0, fail: 0 },
+    // 失败原因分布：kind → 次数
+    causes: {},
+    // 最近 24 小时的 token 直方：小时序号 → { in, out }
+    buckets: {},
+  }
+}
+
+/**
+ * 把落盘里读到的（可能是旧版本写的、也可能是手改坏的）统计补成完整形状。
+ * 缺的字段补默认值，坏的值当 0 —— 界面永远拿得到能算的形状。
+ */
+function normalizeStats(raw) {
+  const stats = blankStats()
+  if (raw === null || typeof raw !== 'object') return stats
+  const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0)
+  for (const key of ['requests', 'input', 'output', 'cacheRead', 'cacheWrite', 'ok', 'fail',
+    'firstChunkMs', 'decodeMs', 'decodeTokens']) {
+    stats[key] = num(raw[key])
+  }
+  if (typeof raw.day === 'string') stats.day = raw.day
+  if (raw.today !== null && typeof raw.today === 'object') {
+    for (const key of ['requests', 'input', 'output', 'cacheRead', 'cacheWrite', 'ok', 'fail']) {
+      stats.today[key] = num(raw.today[key])
+    }
+  }
+  if (raw.causes !== null && typeof raw.causes === 'object') {
+    for (const [kind, count] of Object.entries(raw.causes)) {
+      if (typeof kind === 'string' && num(count) > 0) stats.causes[kind] = num(count)
+    }
+  }
+  if (raw.buckets !== null && typeof raw.buckets === 'object') {
+    for (const [slot, pair] of Object.entries(raw.buckets)) {
+      const index = Number(slot)
+      if (!Number.isFinite(index)) continue
+      const input = num(pair?.in)
+      const output = num(pair?.out)
+      if (input + output === 0) continue
+      stats.buckets[String(index)] = { in: input, out: output }
+    }
+  }
+  return stats
+}
+
+/**
+ * 跨天时把「今日」那一组清零。每次记账前调一次 —— 只在日期变了的时候动手，
+ * 平时是读一次字符串比较，开销可以忽略。
+ */
+function rollDay(stats, at = Date.now()) {
+  const today = dayKey(at)
+  if (stats.day === today) return stats
+  stats.day = today
+  stats.today = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ok: 0, fail: 0 }
+  return stats
+}
+
+/** 往直方里记一笔，顺手丢掉超过 24 小时的老格子，避免状态文件无限长。 */
+function addBucket(stats, at, input, output) {
+  const slot = hourKey(at)
+  const key = String(slot)
+  const pair = stats.buckets[key] ?? { in: 0, out: 0 }
+  stats.buckets[key] = { in: pair.in + input, out: pair.out + output }
+  const oldest = slot - BUCKET_HOURS + 1
+  for (const existing of Object.keys(stats.buckets)) {
+    if (Number(existing) < oldest) delete stats.buckets[existing]
+  }
+}
+
+/** 一分钟错误率窗口。 */
+const ERROR_RATE_WINDOW_MS = 60 * 1000
+/**
+ * 一分钟错误率至少要几个样本才启用判断。
+ * 只跑过一两次就按错误率判死，会把一条刚起来的线误伤。
+ */
+const ERROR_RATE_MIN_SAMPLES = 3
+
+/**
+ * 各类失败默认容忍几次才冷却（照 LiteLLM 的 allowed_fails）。
+ * 瞬时类和未知类给几次机会：一次网络抖动不该把一条好好的线停掉 15 秒。
+ * 额度 / 限流 / 鉴权 / 配置四类为 0 —— 它们重试再多次也不会自己好，
+ * 第一次就该换线。
+ */
+const DEFAULT_ALLOWED_FAILS = {
+  weekly: 0,
+  window: 0,
+  quota: 0,
+  rateLimit: 1,
+  auth: 0,
+  config: 0,
+  transient: 2,
+  other: 1,
+}
+
+/** 各类失败的默认冷却时长（毫秒）。 */const DEFAULT_COOLDOWN_MS = {
   weekly: 7 * 24 * 60 * 60 * 1000,
   window: 5 * 60 * 60 * 1000,
   quota: 5 * 60 * 60 * 1000,
@@ -392,6 +524,15 @@ export function resolveConfig(config = {}) {
   const cooldown = {}
   for (const key of KIND_KEYS) cooldown[key] = asPositiveNumber(rawCooldown[key], DEFAULT_COOLDOWN_MS[key])
 
+  const rawAllowed = (config.allowedFails !== null && typeof config.allowedFails === 'object') ? config.allowedFails : {}
+  const allowedFails = {}
+  for (const key of KIND_KEYS) {
+    const value = rawAllowed[key]
+    allowedFails[key] = typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? Math.trunc(value)
+      : DEFAULT_ALLOWED_FAILS[key]
+  }
+
   return {
     pools,
     cooldown,
@@ -400,6 +541,33 @@ export function resolveConfig(config = {}) {
     // 都试一遍，用户最多等"成员数"次失败。单个池可以用 pool.maxAttemptsPerRequest 覆盖。
     maxAttemptsPerRequest: Math.max(1, Math.trunc(asPositiveNumber(config.maxAttemptsPerRequest, 16))),
     skipCoolingMembers: config.skipCoolingMembers !== false,
+    /**
+     * 每类失败容忍几次才真的冷却（照 LiteLLM 的 allowed_fails）。
+     * 默认：额度/鉴权/配置 0 次（立刻停），限流 1 次，瞬时 2 次，其他 1 次。
+     * 写 0 表示该类不容忍，写大表示这条线更能扛。
+     */
+    allowedFails,
+    /**
+     * 一分钟错误率阈值：最近 60 秒内失败占比超过它就跳过这个成员。
+     * 0.6 = 六成失败才算"这条线在抖"。样本少于 3 次时不启用这条判断。
+     * 注意这里不能走 asPositiveNumber：它会把 0 当成"没填"退回默认值，
+     * 而 0 在这里是有意义的（只要失败过一次就跳过）。
+     */
+    errorRateThreshold: (() => {
+      const raw = config.errorRateThreshold
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0.6
+      return Math.min(1, Math.max(0, raw))
+    })(),
+    /**
+     * 并发时要不要挑"当前在飞请求最少"的那条线（LiteLLM 的 least-busy）。
+     * 默认开：不挑的话几个并发请求会一起压在同一条线上排队。
+     */
+    leastBusy: config.leastBusy !== false,
+    /**
+     * 延迟优先：按成员最近一次首字延迟排序，快的先派。
+     * 默认关 —— 轮转已经保证了均摊，延迟优先会让慢线几乎不被使用。
+     */
+    preferFast: config.preferFast === true,
     /**
      * 池对外宣告的上下文窗口再加一道上限。dsh 按"窗口 × 阈值比例"决定什么时候
      * 自动压缩上下文：窗口报 1,000,000 就意味着要长到 80 万 token 才压。
@@ -768,6 +936,12 @@ class KeyPoolAdapter {
         skippedCooling += 1
         continue
       }
+      // 一分钟错误率过高：这条线现在不稳，先跳过，让别人接。它没有进冷却账本，
+      // 六十秒后样本滚出窗口就自动回到候选里。
+      if (this.plugin.erratic(pool, member)) {
+        skippedCooling += 1
+        continue
+      }
       const inner = this.plugin.innerFor(member.provider)
       if (inner === undefined) {
         this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 的路由 ${member.provider} 当前没有适配器，跳过`)
@@ -806,37 +980,44 @@ class KeyPoolAdapter {
         const prepared = typeof inner.prepareCall === 'function'
           ? await inner.prepareCall(member.provider, member.model, signal)
           : undefined
-        const stream = prepared === undefined ? inner.stream(request) : prepared.stream(request)
-        for await (const chunk of stream) {
-          if (chunk?.type === 'finish') {
-            const reason = chunk.reason
-            if (reason?.kind === 'error' || reason?.kind === 'aborted') {
-              failure = reason.failure ?? { message: '成员返回了空的失败原因', code: 'UNKNOWN' }
-              // 终止块先不转发：只要还没吐出过内容，就还有换成员的机会。
-              break
+        // 记在飞：并发时别的请求会看到这条线正忙着，优先挑空的那条。
+        this.plugin.enter(member)
+        try {
+          const stream = prepared === undefined ? inner.stream(request) : prepared.stream(request)
+          for await (const chunk of stream) {
+            if (chunk?.type === 'finish') {
+              const reason = chunk.reason
+              if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+                failure = reason.failure ?? { message: '成员返回了空的失败原因', code: 'UNKNOWN' }
+                // 终止块先不转发：只要还没吐出过内容，就还有换成员的机会。
+                break
+              }
+              this.plugin.markHealthy(pool, member)
+              this.plugin.noteSample(pool, member, true)
+              this.plugin.recordUsage(pool, member, usageSample(usageBlock, startedAt, firstChunkAt, Date.now()))
+              for (const item of deferred) yield item
+              yield chunk
+              return
             }
-            this.plugin.markHealthy(pool, member)
-            this.plugin.recordUsage(pool, member, usageSample(usageBlock, startedAt, firstChunkAt, Date.now()))
-            for (const item of deferred) yield item
-            yield chunk
-            return
+            if (chunk?.type === 'usage') {
+              // 有的上游分多段报 usage（先是输入，后是输出），后到的覆盖先到的，
+              // 但缺的桶要继承前一次的，不能把已经报过的输入量清零。
+              usageBlock = { ...(usageBlock ?? {}), ...(chunk.usage ?? {}) }
+              deferred.push(chunk)
+              continue
+            }
+            if (CONTENT_CHUNKS.has(chunk?.type)) {
+              emitted = true
+              if (firstChunkAt === 0) firstChunkAt = Date.now()
+              for (const item of deferred) yield item
+              deferred.length = 0
+              yield chunk
+            } else {
+              deferred.push(chunk)
+            }
           }
-          if (chunk?.type === 'usage') {
-            // 有的上游分多段报 usage（先是输入，后是输出），后到的覆盖先到的，
-            // 但缺的桶要继承前一次的，不能把已经报过的输入量清零。
-            usageBlock = { ...(usageBlock ?? {}), ...(chunk.usage ?? {}) }
-            deferred.push(chunk)
-            continue
-          }
-          if (CONTENT_CHUNKS.has(chunk?.type)) {
-            emitted = true
-            if (firstChunkAt === 0) firstChunkAt = Date.now()
-            for (const item of deferred) yield item
-            deferred.length = 0
-            yield chunk
-          } else {
-            deferred.push(chunk)
-          }
+        } finally {
+          this.plugin.leave(member)
         }
       } catch (error) {
         failure = {
@@ -858,6 +1039,15 @@ class KeyPoolAdapter {
       }
 
       const kind = classifyFailure(failure)
+      this.plugin.noteSample(pool, member, false)
+      // 容忍次数：这条线还没失败到设定的次数时，先不冷却、下一次照样让它上；
+      // 到了才真的停。额度类和鉴权类默认 0，所以它们还是第一次就停。
+      const streak = this.plugin.failStreak(pool, member)
+      if (streak <= this.plugin.allowedFails(kind)) {
+        this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 失败（${kind}/${failure.code}）第 ${streak} 次，还在容忍范围内，不冷却：${scrubSecrets(failure.message)}`)
+        lastFailure = failure
+        continue
+      }
       const cooldownMs = this.plugin.cool(pool, member, kind, failure)
       this.plugin.log('warn', `[${pool.route}] 成员 ${member.label} 失败（${kind}/${failure.code}），冷却 ${Math.round(cooldownMs / 1000)}s：${scrubSecrets(failure.message)}`)
 
@@ -1022,11 +1212,41 @@ export function apply(ctx, rawConfig = {}) {
     }
     if (all.length <= 1) return [...all]
     // 关掉轮转就是彻底回到旧行为：不但不铺权重表，连游标都不动、不做旋转。
-    if (!rotationEnabled(pool)) return [...all]
+    if (!rotationEnabled(pool)) return sortByPriority(pool, [...all])
     const table = weightedOrder(all, all.map(m => m.weight))
     if (table.length === 0) return [...all]
     const cursor = advance ? takeCursor(pool, table.length) : 0
-    return rotateDedup(table, cursor)
+    return sortByPriority(pool, rotateDedup(table, cursor))
+  }
+
+  /**
+   * 在一份已经排好的候选序上做两件事：
+   *
+   *  1. 并发优先（least-busy，默认开）：当前有请求正在跑的成员往后放。不做这件事
+   *     时，两个并发请求会都被轮转游标推到相邻线上、其中一个照样排队；做了之后
+   *     第二个请求自然落到还空着的那条线上。只在"同样可选"的成员之间调整次序，
+   *     不动轮转给出的均摊比例（稳定排序，忙闲相同的保持原序）。
+   *  2. 延迟优先（preferFast，默认关）：按最近一次首字延迟从小到大排。默认关是
+   *     因为它会让最慢的那条线几乎永远轮不到；用户明确想要"最快"时才开。
+   *
+   * 两者都只重排本次派工的顺序，不改任何成员的额度账本。
+   */
+  function sortByPriority(pool, members) {
+    if (members.length <= 1) return members
+    let list = members
+    if (config.leastBusy) {
+      list = list
+        .map((member, index) => ({ member, index, busy: plugin.inflightOf(member) }))
+        .sort((a, b) => (a.busy - b.busy) || (a.index - b.index))
+        .map(item => item.member)
+    }
+    if (config.preferFast) {
+      list = list
+        .map((member, index) => ({ member, index, first: plugin.firstChunkOf(pool, member) }))
+        .sort((a, b) => (a.first - b.first) || (a.index - b.index))
+        .map(item => item.member)
+    }
+    return list
   }
 
   /**
@@ -1243,6 +1463,29 @@ export function apply(ctx, rawConfig = {}) {
   // 正在跑的探针，防止对同一个成员并发发两发。
   const probeInflight = new Map()
 
+  /**
+   * 一分钟错误率窗口：key = 池路由\u0000密钥组，值是这条线最近的成败事件。
+   * 只活在内存里 —— 它回答的是"这条线现在稳不稳"，进程重启后重新观察。
+   */
+  const sampleLog = new Map()
+  // 当前在飞的请求数：并发时挑最闲的那条线（LiteLLM 的 least-busy）。
+  const inflight = new Map()
+
+  /** 取一个成员最近一分钟的成败计数。 */
+  function recentSamples(pool, member) {
+    const key = groupKeyOf(pool, member)
+    const now = Date.now()
+    const list = (sampleLog.get(key) ?? []).filter(item => now - item.at < ERROR_RATE_WINDOW_MS)
+    sampleLog.set(key, list)
+    let ok = 0
+    let fail = 0
+    for (const item of list) {
+      if (item.ok) ok += 1
+      else fail += 1
+    }
+    return { ok, fail }
+  }
+
   const plugin = {
     /** 从内部路由表里取某个成员 provider 的适配器实例。 */
     innerFor(provider) {
@@ -1390,6 +1633,76 @@ export function apply(ctx, rawConfig = {}) {
       if (entry === undefined) return false
       return typeof entry.blockedUntil === 'number' && entry.blockedUntil > Date.now()
     },
+    /**
+     * 一分钟错误率：最近 60 秒内这条线的失败占比超过阈值就不派它。
+     *
+     * 和冷却的区别很重要：冷却是一次失败后的"停一段"，这里只是"现在这条线在抖，
+     * 先让别人接"，不进冷却账本、不改任何持久状态，六十秒后样本滚出窗口就自动
+     * 回到候选里。LiteLLM 的 error-rate 规则就是这个意思。
+     */
+    erratic(pool, member) {
+      if (!config.skipCoolingMembers) return false
+      const recent = recentSamples(pool, member)
+      const total = recent.ok + recent.fail
+      // 样本太少时不判断：只跑过一两次就判死，反而把好好的线剔掉。
+      if (total < ERROR_RATE_MIN_SAMPLES) return false
+      return recent.fail / total > config.errorRateThreshold
+    },
+    /** 这条线当前连续失败了几次。成功后归零。 */
+    failStreak(pool, member) {
+      const entry = state.groups[groupKeyOf(pool, member)]
+      return typeof entry?.failStreak === 'number' ? entry.failStreak : 0
+    },
+    /** 这一类失败容忍几次才真冷却。0 = 不容忍，第一次就停。 */
+    allowedFails(kind) {
+      const value = config.allowedFails[kind]
+      return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+    },
+    /**
+     * 当前在飞的请求数。并发时用它挑"最闲的那条线"（LiteLLM 的 least-busy）。
+     * 只活在内存：进程重启归零，反正重启时也没有在飞的请求了。
+     */
+    enter(member) {
+      const key = `${member.provider}\u0000${member.label}`
+      inflight.set(key, (inflight.get(key) ?? 0) + 1)
+    },
+    leave(member) {
+      const key = `${member.provider}\u0000${member.label}`
+      const next = (inflight.get(key) ?? 1) - 1
+      if (next <= 0) inflight.delete(key)
+      else inflight.set(key, next)
+    },
+    inflightOf(member) {
+      return inflight.get(`${member.provider}\u0000${member.label}`) ?? 0
+    },
+    /**
+     * 这个成员最近一次的首字延迟（毫秒）；没跑过就当"不好不坏"给一个中间值，
+     * 不能让新成员因为没数据被永远排到最后，也不能让它永远排第一。
+     */
+    firstChunkOf(pool, member) {
+      const entry = state.groups[groupKeyOf(pool, member)]
+      const stats = entry?.stats
+      if (stats === undefined || typeof stats !== 'object') return Number.MAX_SAFE_INTEGER
+      const value = stats.firstChunkMs
+      return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : Number.MAX_SAFE_INTEGER
+    },
+    /** 记一次「派工了、结果还行」的样本，供一分钟错误率用（只在内存，不落盘）。 */
+    noteSample(pool, member, ok) {
+      const key = groupKeyOf(pool, member)
+      const now = Date.now()
+      const list = (sampleLog.get(key) ?? []).filter(item => now - item.at < ERROR_RATE_WINDOW_MS)
+      list.push({ at: now, ok })
+      sampleLog.set(key, list)
+      if (ok) {
+        // 一次成功就把连续失败计数归零：抖动过去了。
+        const entry = state.groups[key]
+        if (entry !== undefined && entry.failStreak !== undefined) delete entry.failStreak
+        return
+      }
+      const entry = state.groups[key] ?? {}
+      entry.failStreak = (typeof entry.failStreak === 'number' ? entry.failStreak : 0) + 1
+      state.groups[key] = entry
+    },
     /** 标记一次失败，返回实际冷却时长（毫秒）。 */
     cool(pool, member, kind, failure) {
       const group = groupKeyOf(pool, member)
@@ -1410,6 +1723,14 @@ export function apply(ctx, rawConfig = {}) {
         : undefined
       if (retryAfter !== undefined) ms = Math.min(Math.max(ms, retryAfter), ms * 2)
       const previous = state.groups[group] ?? {}
+      const at = now
+      // 统计必须原样带过来。以前这里重建记录时只保留失败字段，导致「攒了九千次
+      // 成功、统计里还是 requests=1」这种假数字 —— 统计和冷却账本同住一条记录，
+      // 谁重建这条记录，谁就得负责把统计搬过去。
+      const stats = rollDay(normalizeStats(previous.stats), at)
+      stats.fail += 1
+      stats.today.fail += 1
+      stats.causes[kind] = (stats.causes[kind] ?? 0) + 1
       state.groups[group] = {
         blockedUntil: now + ms,
         kind,
@@ -1421,6 +1742,7 @@ export function apply(ctx, rawConfig = {}) {
         okCount: typeof previous.okCount === 'number' ? previous.okCount : 0,
         lastFailureAt: now,
         ...(typeof previous.lastOkAt === 'number' ? { lastOkAt: previous.lastOkAt } : {}),
+        stats,
       }
       writeState(config.statePath, state)
       return ms
@@ -1430,10 +1752,16 @@ export function apply(ctx, rawConfig = {}) {
       const group = groupKeyOf(pool, member)
       const previous = state.groups[group] ?? {}
       const wasBlocked = typeof previous.blockedUntil === 'number' && previous.blockedUntil > Date.now()
+      const at = Date.now()
+      const stats = rollDay(normalizeStats(previous.stats), at)
+      stats.ok += 1
+      stats.today.ok += 1
       const entry = {
         okCount: (typeof previous.okCount === 'number' ? previous.okCount : 0) + 1,
         failCount: typeof previous.failCount === 'number' ? previous.failCount : 0,
-        lastOkAt: Date.now(),
+        lastOkAt: at,
+        // 同上：重建记录必须把统计搬过去，否则每成功一次统计就回一次原点。
+        stats,
       }
       for (const key of ['kind', 'code', 'message', 'lastFailureAt', 'label', 'pool']) {
         if (previous[key] !== undefined) entry[key] = previous[key]
@@ -1451,20 +1779,30 @@ export function apply(ctx, rawConfig = {}) {
       const num = value => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
       const group = groupKeyOf(pool, member)
       const previous = state.groups[group] ?? {}
-      const before = previous.stats ?? {}
-      const stats = {
-        input: num(before.input) + num(sample.input),
-        output: num(before.output) + num(sample.output),
-        cacheRead: num(before.cacheRead) + num(sample.cacheRead),
-        cacheWrite: num(before.cacheWrite) + num(sample.cacheWrite),
-        requests: num(before.requests) + 1,
-        // 速度与首字延迟只留最近一次的样本：历史平均会把"刚换号"的当下表现冲淡，
-        // 而用户看这一栏正是想判断"这个号现在快不快"。
-        ...(num(sample.decodeMs) > 0 && num(sample.decodeTokens) > 0
-          ? { decodeMs: num(sample.decodeMs), decodeTokens: num(sample.decodeTokens) }
-          : {}),
-        ...(num(sample.firstChunkMs) > 0 ? { firstChunkMs: num(sample.firstChunkMs) } : {}),
+      const at = Date.now()
+      const stats = rollDay(normalizeStats(previous.stats), at)
+      const input = num(sample.input)
+      const output = num(sample.output)
+      const cacheRead = num(sample.cacheRead)
+      const cacheWrite = num(sample.cacheWrite)
+      stats.requests += 1
+      stats.input += input
+      stats.output += output
+      stats.cacheRead += cacheRead
+      stats.cacheWrite += cacheWrite
+      stats.today.requests += 1
+      stats.today.input += input
+      stats.today.output += output
+      stats.today.cacheRead += cacheRead
+      stats.today.cacheWrite += cacheWrite
+      if (input + output + cacheRead + cacheWrite > 0) addBucket(stats, at, input, output)
+      // 速度与首字延迟只留最近一次的样本：历史平均会把"刚换号"的当下表现冲淡，
+      // 而用户看这一栏正是想判断"这个号现在快不快"。
+      if (num(sample.decodeMs) > 0 && num(sample.decodeTokens) > 0) {
+        stats.decodeMs = num(sample.decodeMs)
+        stats.decodeTokens = num(sample.decodeTokens)
       }
+      if (num(sample.firstChunkMs) > 0) stats.firstChunkMs = num(sample.firstChunkMs)
       state.groups[group] = { ...previous, stats }
       writeState(config.statePath, state)
     },
@@ -1635,23 +1973,54 @@ export function apply(ctx, rawConfig = {}) {
           : (Array.isArray(capacity.reasoning?.efforts) ? 'declared' : 'undeclared')
         const probe = plugin.probeResult(pool, member)
         if (probe !== undefined) row.probe = probe
-        // 用量：累计 token、累计缓存、最近一次的速度与首字延迟。没跑过就不给字段，
-        // 界面据此显示 —，不写 0。
-        const stats = entry.stats
-        if (stats !== undefined && typeof stats === 'object') {
+        // 用量：累计 token、今日 token、失败原因分布、最近 24 小时直方、最近一次
+        // 的速度与首字延迟。没跑过就不给字段，界面据此显示 —，不写 0。
+        const stats = entry.stats === undefined ? undefined : normalizeStats(entry.stats)
+        if (stats !== undefined) {
           const usage = {}
-          if (typeof stats.input === 'number' && stats.input > 0) usage.input = stats.input
-          if (typeof stats.output === 'number' && stats.output > 0) usage.output = stats.output
-          if (typeof stats.cacheRead === 'number' && stats.cacheRead > 0) usage.cacheRead = stats.cacheRead
-          if (typeof stats.cacheWrite === 'number' && stats.cacheWrite > 0) usage.cacheWrite = stats.cacheWrite
-          if (typeof stats.requests === 'number' && stats.requests > 0) usage.requests = stats.requests
-          if (typeof stats.firstChunkMs === 'number' && stats.firstChunkMs > 0) usage.firstChunkMs = stats.firstChunkMs
-          if (typeof stats.decodeMs === 'number' && stats.decodeMs > 0
-            && typeof stats.decodeTokens === 'number' && stats.decodeTokens > 0) {
+          if (stats.input > 0) usage.input = stats.input
+          if (stats.output > 0) usage.output = stats.output
+          if (stats.cacheRead > 0) usage.cacheRead = stats.cacheRead
+          if (stats.cacheWrite > 0) usage.cacheWrite = stats.cacheWrite
+          if (stats.requests > 0) usage.requests = stats.requests
+          if (stats.ok > 0) usage.ok = stats.ok
+          if (stats.fail > 0) usage.fail = stats.fail
+          if (stats.firstChunkMs > 0) usage.firstChunkMs = stats.firstChunkMs
+          if (stats.decodeMs > 0 && stats.decodeTokens > 0) {
             usage.decodeMs = stats.decodeMs
             usage.decodeTokens = stats.decodeTokens
           }
           if (Object.keys(usage).length > 0) row.usage = usage
+
+          // 今日一栏：跨天自动归零，界面拿它显示"今天烧了多少"。
+          const rolled = rollDay(stats, now)
+          const today = rolled.today
+          if (today.requests > 0 || today.input + today.output + today.cacheRead + today.cacheWrite > 0) {
+            const daily = {}
+            if (today.input > 0) daily.input = today.input
+            if (today.output > 0) daily.output = today.output
+            if (today.cacheRead > 0) daily.cacheRead = today.cacheRead
+            if (today.cacheWrite > 0) daily.cacheWrite = today.cacheWrite
+            daily.requests = today.requests
+            if (today.ok > 0) daily.ok = today.ok
+            if (today.fail > 0) daily.fail = today.fail
+            row.today = daily
+          }
+
+          // 失败原因分布：哪一类失败最多，一眼看出是"额度不够"还是"网络抖"。
+          const causes = Object.entries(rolled.causes).filter(([, count]) => count > 0)
+          if (causes.length > 0) {
+            row.causes = Object.fromEntries(causes.sort((a, b) => b[1] - a[1]))
+          }
+
+          // 最近 24 小时直方：按真实时钟对齐到小时，缺的小时补 0，界面直接画线。
+          const series = []
+          const newest = hourKey(now)
+          for (let slot = newest - BUCKET_HOURS + 1; slot <= newest; slot += 1) {
+            const pair = rolled.buckets[String(slot)] ?? { in: 0, out: 0 }
+            series.push({ at: new Date(slot * 3_600_000).toISOString(), in: pair.in, out: pair.out })
+          }
+          if (series.some(point => point.in + point.out > 0)) row.series = series
         }
         return row
       })
@@ -1667,6 +2036,43 @@ export function apply(ctx, rawConfig = {}) {
         const recoveries = cooling
           .map(member => Date.parse(member.coolingUntil ?? ''))
           .filter(value => Number.isFinite(value))
+        // 池级汇总：把成员上已经算好的 token / 今日 / 成功率加起来，界面顶部
+        // 那条状态带直接用，不用逐行再加一遍。
+        const total = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ok: 0, fail: 0 }
+        const todayTotal = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ok: 0, fail: 0 }
+        const causes = {}
+        for (const member of members) {
+          if (member.usage !== undefined) {
+            for (const key of Object.keys(total)) total[key] += member.usage[key] ?? 0
+          }
+          if (member.today !== undefined) {
+            for (const key of Object.keys(todayTotal)) todayTotal[key] += member.today[key] ?? 0
+          }
+          if (member.causes !== undefined) {
+            for (const [kind, count] of Object.entries(member.causes)) {
+              causes[kind] = (causes[kind] ?? 0) + count
+            }
+          }
+        }
+        const usage = {}
+        if (total.requests > 0) usage.requests = total.requests
+        if (total.input + total.output + total.cacheRead + total.cacheWrite > 0) {
+          usage.input = total.input
+          usage.output = total.output
+          usage.cacheRead = total.cacheRead
+          if (total.cacheWrite > 0) usage.cacheWrite = total.cacheWrite
+        }
+        if (total.ok + total.fail > 0) { usage.ok = total.ok; usage.fail = total.fail }
+        const daily = {}
+        if (todayTotal.requests > 0) daily.requests = todayTotal.requests
+        if (todayTotal.input + todayTotal.output + todayTotal.cacheRead + todayTotal.cacheWrite > 0) {
+          daily.input = todayTotal.input
+          daily.output = todayTotal.output
+          daily.cacheRead = todayTotal.cacheRead
+          if (todayTotal.cacheWrite > 0) daily.cacheWrite = todayTotal.cacheWrite
+        }
+        if (todayTotal.ok + todayTotal.fail > 0) { daily.ok = todayTotal.ok; daily.fail = todayTotal.fail }
+        const sortedCauses = Object.entries(causes).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1])
         return {
           route: pool.route,
           displayName: pool.displayName,
@@ -1688,6 +2094,10 @@ export function apply(ctx, rawConfig = {}) {
           reasoning: aggregateReasoning(
             pool.members.filter(member => member.enabled !== false && plugin.available(member.provider)),
           ),
+          // 池级汇总：顶部状态带直接用这两个，不用逐行加。
+          ...(Object.keys(usage).length > 0 ? { usage } : {}),
+          ...(Object.keys(daily).length > 0 ? { today: daily } : {}),
+          ...(sortedCauses.length > 0 ? { causes: Object.fromEntries(sortedCauses) } : {}),
           members,
         }
       })

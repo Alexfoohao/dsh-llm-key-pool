@@ -191,6 +191,28 @@
   .shell { display: flex; flex-direction: column; gap: 12px; padding-left: 12px; border-left: 2px solid var(--line-weak); min-width: 0; }
   .shell-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .shell-title { font-size: 13px; line-height: 19px; font-weight: 600; color: var(--ink); }
+  /* 池级汇总带：一行看完"这个池现在烧了多少、命中多少、稳不稳"。
+     放在卡片头下面、成员表上面，收起状态也显示 —— 收起时更需要这一行。 */
+  .summary {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 9px 14px;
+    font-size: 12.5px; line-height: 18px; color: var(--ink3); min-width: 0;
+  }
+  /* 卡片头展开时自己就有下边框，这里不重复画；收起时补一条，把汇总带和标题分开。 */
+  .card-head:not(.has-body) + .summary { border-top: .5px solid var(--line-weak); }
+  .summary-item { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; }
+  .summary-key { color: var(--ink-cap); font-size: 11.5px; }
+  .summary-val { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .summary-val.dim { color: var(--ink3); }
+  /* 24 小时直方：一条细柱图，看得出"今天什么时候在干活"。 */
+  .spark { display: block; flex: none; }
+  .spark rect { fill: var(--accent); opacity: .55; }
+  .spark rect.hot { opacity: 1; }
+  /* 失败原因分布：额度、限流、超时各占几次，一眼看出是哪一类。 */
+  .causes { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .cause { display: inline-flex; align-items: baseline; gap: 3px; font-size: 11.5px; color: var(--ink3); }
+  .cause b { font-weight: 500; color: var(--ink2); font-variant-numeric: tabular-nums; }
+  .cause-sep { color: var(--ink-cap); font-size: 11.5px; margin: 0 2px; }
   .empty { padding: 28px 14px; text-align: center; color: var(--ink3); font-size: 13px; line-height: 20px; }
   .toast {
     position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(6px);
@@ -234,13 +256,31 @@
     .card-head { padding: 10px 12px; gap: 6px; }
     .foot { padding: 10px 12px; }
     .name { max-width: 150px; }
-    th, td { padding: 7px 8px; }
-    /* 再窄就不硬挤：表格保底宽度 + 横向滚动，比把按钮折成三行更好读。 */
-    table { min-width: 560px; }
-    .col-ops { width: 186px; }
-    .ops button { padding: 0 10px; font-size: 12px; }
-    .ops button.icon { width: 26px; padding: 0; }
-    .acts { gap: 4px; }
+    /* 手机宽度不再横向滚动表格：每个成员变成一块，字段自上而下排。
+       横向滚动会把操作列整排切掉一半，比折行难用得多。 */
+    .scroll { overflow-x: visible; }
+    table { min-width: 0; display: block; }
+    colgroup, thead { display: none; }
+    tbody { display: block; }
+    tbody tr {
+      display: grid;
+      grid-template-columns: 22px minmax(0, 1fr);
+      gap: 2px 8px;
+      padding: 10px 12px;
+      border-bottom: .5px solid var(--line-weak);
+    }
+    tbody tr:last-child { border-bottom: 0; }
+    td { display: block; padding: 0; border: 0; }
+    td.num { grid-row: 1 / span 3; padding-top: 3px; }
+    td:nth-child(2) { grid-column: 2; }
+    td:nth-child(3) { grid-column: 2; margin-top: 4px; }
+    td.ops { grid-column: 2; margin-top: 8px; align-items: flex-start; }
+    .ops { align-items: flex-start; }
+    .acts { justify-content: flex-start; }
+    .th-ops { display: none; }
+    .ops button { padding: 0 9px; font-size: 11.5px; }
+    .ops button.icon { width: 24px; padding: 0; }
+    .summary { gap: 10px 12px; padding: 8px 12px; }
   }
 </style>
 </head>
@@ -517,9 +557,12 @@ function el(tag, props = {}, children = []) {
  * 直接摆进表格谁都读不懂；认得的翻中文，认不得的留原始码。
  */
 const REASONS = {
+  weekly: '周额度用尽',
+  window: '窗口额度用尽',
   quota: '额度用尽',
   ratelimit: '触发限流',
   auth: '鉴权失败',
+  config: '请求被上游拒绝',
   network: '连不上',
   timeout: '超时',
   server: '上游报错',
@@ -616,6 +659,131 @@ function capacityText(member) {
 
 /** 哪些号池是展开的。默认全部收起。 */
 const openState = new Map()
+
+/** 一份统计（成员或池级）折算成界面要的几样数；全空返回 null。 */
+function figures(usage) {
+  if (usage === undefined || usage === null) return null
+  const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+  const input = num(usage.input)
+  const cacheRead = num(usage.cacheRead)
+  const cacheWrite = num(usage.cacheWrite)
+  const output = num(usage.output)
+  const promptTokens = input + cacheRead + cacheWrite
+  const ok = num(usage.ok)
+  const fail = num(usage.fail)
+  return {
+    promptTokens,
+    output,
+    total: promptTokens + output,
+    rate: promptTokens > 0 ? cacheRead / promptTokens * 100 : 0,
+    ok,
+    fail,
+    requests: num(usage.requests),
+    successRate: ok + fail > 0 ? ok / (ok + fail) * 100 : 0,
+  }
+}
+
+/**
+ * 24 小时直方：一根根细柱，高度按 token 量归一化。
+ * 没有柱子的钟点保留 1px 的底线，让"这条线今天什么时候在干活"一眼看得出来。
+ */
+function sparkline(series) {
+  if (!Array.isArray(series) || series.length === 0) return null
+  const width = 96
+  const height = 20
+  const barWidth = width / series.length
+  const peak = Math.max(...series.map(point => point.in + point.out), 1)
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('class', 'spark')
+  svg.setAttribute('width', String(width))
+  svg.setAttribute('height', String(height))
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`)
+  svg.setAttribute('role', 'img')
+  svg.setAttribute('aria-label', '最近 24 小时的 token 用量')
+  series.forEach((point, index) => {
+    const total = point.in + point.out
+    const ratio = total / peak
+    const barHeight = total === 0 ? 1 : Math.max(2, Math.round(ratio * height))
+    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+    rect.setAttribute('x', String(index * barWidth + 0.5))
+    rect.setAttribute('y', String(height - barHeight))
+    rect.setAttribute('width', String(Math.max(1, barWidth - 1)))
+    rect.setAttribute('height', String(barHeight))
+    rect.setAttribute('rx', '1')
+    if (ratio > 0.6) rect.setAttribute('class', 'hot')
+    svg.append(rect)
+  })
+  const title = document.createElementNS('http://www.w3.org/2000/svg', 'title')
+  title.textContent = `最近 24 小时：峰值 ${fmtTokens(peak)} token/小时`
+  svg.append(title)
+  return svg
+}
+
+/**
+ * 池级汇总带。收起状态也显示 —— 收起时更需要这一行：不用展开就知道
+ * 这个池今天烧了多少、缓存命不命、稳不稳。
+ */
+function summaryBand(pool) {
+  const usage = figures(pool.usage)
+  const today = figures(pool.today)
+  const causes = pool.causes === undefined ? [] : Object.entries(pool.causes)
+  const nodes = []
+
+  if (today !== null && today.total > 0) {
+    nodes.push(el('span', { class: 'summary-item' }, [
+      el('span', { class: 'summary-key', text: '今日' }),
+      el('span', { class: 'summary-val', text: fmtTokens(today.total) }),
+    ]))
+  }
+  if (usage !== null && usage.total > 0) {
+    nodes.push(el('span', {
+      class: 'summary-item',
+      title: '从装上这个版本起累计；入与出都算在内',
+    }, [
+      el('span', { class: 'summary-key', text: '累计' }),
+      el('span', { class: 'summary-val dim', text: fmtTokens(usage.total) }),
+    ]))
+  }
+  if (usage !== null && usage.promptTokens > 0) {
+    nodes.push(el('span', {
+      class: 'summary-item',
+      title: '缓存命中率 = 命中缓存的输入 / 全部输入。越高越省钱',
+    }, [
+      el('span', { class: 'summary-key', text: '缓存' }),
+      el('span', { class: 'summary-val', text: `${roundPct(usage.rate)}%` }),
+    ]))
+  }
+  if (usage !== null && usage.ok + usage.fail > 0) {
+    const rate = usage.successRate
+    nodes.push(el('span', {
+      class: 'summary-item',
+      title: `累计 ${usage.ok} 次成功 / ${usage.fail} 次失败`,
+    }, [
+      el('span', { class: 'summary-key', text: '成功' }),
+      el('span', {
+        class: `summary-val ${rate >= 98 ? '' : rate >= 90 ? '' : 'tone-bad'}`,
+        text: `${roundPct(rate)}%`,
+      }),
+    ]))
+  }
+  if (causes.length > 0) {
+    // 只列前两类：额度类和中转类通常占绝大多数，列全反而看不清。
+    const box = el('span', { class: 'cause' })
+    box.append(el('span', { class: 'summary-key', text: '失败' }))
+    causes.slice(0, 2).forEach(([kind, count], order) => {
+      if (order > 0) box.append(el('span', { class: 'cause-sep', text: '·' }))
+      const item = el('span', { class: 'cause' })
+      item.append(document.createTextNode(`${REASONS[kind] ?? kind} `))
+      item.append(el('b', { text: String(count) }))
+      box.append(item)
+    })
+    nodes.push(box)
+  }  if (nodes.length === 0) return null
+  const band = el('div', { class: 'summary' })
+  for (const node of nodes) band.append(node)
+  return band
+}
+
 
 function render() {
   const main = $('pools')
@@ -789,6 +957,9 @@ function renderPool(pool, index, total) {
   ])
   card.append(head)
 
+  const band = summaryBand(pool)
+  if (band !== null) card.append(band)
+
   if (!isOpen) {
     // 收起状态：只留一行概要；有失效成员时明确写出来。
     if (dead > 0) {
@@ -828,7 +999,12 @@ function renderPool(pool, index, total) {
     // 统计行只留用户要的四项（冷缺在状态里、token/缓存/延迟在这里）；入出明细、
     // 吐字速度和成功失败次数都挪到悬停提示，不占版面。
     const stats = usageText(member)
-    const detail = [usageDetail(member), `累计 ${member.okCount ?? 0} 次成功 · ${member.failCount ?? 0} 次失败`]
+    const successText = (() => {
+      const fig = figures(member.usage)
+      if (fig === null || fig.ok + fig.fail === 0) return ''
+      return `成功率 ${roundPct(fig.successRate)}%（${fig.ok} 成功 / ${fig.fail} 失败）`
+    })()
+    const detail = [usageDetail(member), successText]
       .filter(text => text !== '').join('\n')
 
     // 思考档位：只有这个成员真的声明了档位时才给下拉，否则显示 —。
@@ -931,6 +1107,11 @@ function renderPool(pool, index, total) {
         stats === ''
           ? document.createTextNode('')
           : el('div', { class: 'mono clip', title: detail, text: stats }),
+        member.series === undefined
+          ? document.createTextNode('')
+          : el('div', { class: 'mono', style: 'margin-top:4px' }, [
+            sparkline(member.series) ?? document.createTextNode(''),
+          ]),
         member.cooling && member.lastMessage
           ? el('div', {
             class: 'mono clip clip-1',
