@@ -337,6 +337,12 @@ export function resolvePool(raw, index, takenRoutes = new Set()) {
     members,
     // false = 这个池的冷却只记在自己账上（默认）；true = 与同 keyGroup 的其他池共享。
     shareCooldown: raw.shareCooldown === true,
+    /**
+     * false = 关掉轮转，永远按成员顺序从头试（旧行为，排查时用）。
+     * 默认 true：每个请求把「轮到的那一个」转成第一位，负载平均落到每条活着的线上。
+     * 老配置没有这个字段，读出来就是 true，行为自动变好，不用改任何现有池。
+     */
+    rotation: raw.rotation !== false,
   }
 }
 
@@ -358,6 +364,7 @@ export function resolveConfig(config = {}) {
       model: config.model,
       members: config.members,
       shareCooldown: config.shareCooldown,
+      rotation: config.rotation,
     })
   }
   if (Array.isArray(config.pools)) rawPools.push(...config.pools)
@@ -522,6 +529,7 @@ function poolRecord(pool, order) {
     model: pool.model,
     ...(typeof pool.shell === 'string' && pool.shell.length > 0 ? { shell: pool.shell } : {}),
     shareCooldown: pool.shareCooldown === true,
+    rotation: pool.rotation !== false,
     order,
     members: pool.members.map(member => ({
       label: member.label,
@@ -542,6 +550,7 @@ function poolFromRecord(record) {
     model: asString(record.model, DEFAULT_PUBLIC_MODEL),
     ...(typeof record.shell === 'string' && record.shell.length > 0 ? { shell: record.shell } : {}),
     shareCooldown: record.shareCooldown === true,
+    rotation: record.rotation !== false,
     members: (Array.isArray(record.members) ? record.members : []).map(member => ({
       label: asString(member?.label, String(member?.provider ?? 'member')),
       provider: String(member?.provider ?? ''),
@@ -651,7 +660,9 @@ class KeyPoolAdapter {
       return { provider: route, id: pool.model, name: pool.model, ...meta }
     }
 
-    const candidates = this.plugin.orderedMembers(pool, model)
+    // 这里只是读元信息，不推进轮转游标 —— 否则每解一次模型就把派工顺序带偏一格，
+    // 真正发请求的那次反而拿不到预期的起点。
+    const candidates = this.plugin.orderedMembers(pool, model, false)
     for (const member of candidates) {
       if (member.model !== model) continue
       if (this.plugin.cooling(pool, member)) continue
@@ -906,6 +917,7 @@ export function apply(ctx, rawConfig = {}) {
       model: pool.model,
       ...(pool.shell === undefined ? {} : { shell: pool.shell }),
       shareCooldown: pool.shareCooldown,
+      rotation: pool.rotation !== false,
       members: pool.members.map(member => ({ ...member })),
     }))
   }
@@ -955,23 +967,120 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * 按成员数组顺序排出候选。过滤：停用的、服务商已经被删掉的。
+   * 轮转游标：池路由 → 下一个该排第一的成员位置。
+   *
+   * 为什么要有它：以前 orderedMembers 永远原样返回配置顺序，所有请求都先压第 1 位，
+   * 第 1 位没额度就逐个往后撞，等于「名义上 6 个成员、实际只有 1 个在干活」。
+   * 有了游标之后，每次派工把「轮到的那个成员」转成新的第 1 位，其余成员按原顺序
+   * 跟在后面兜底。这样负载会平均落到每一条还活着的线上。
+   *
+   * 游标只活在内存里：进程重启从 0 开始，没关系 —— 它只是个起点，不是状态。
+   */
+  const rotationCursor = new Map()
+
+  function rotationEnabled(pool) {
+    return pool.rotation !== false
+  }
+
+  /** 取出游标并按池成员数取模，防止成员增删后越界。 */
+  function takeCursor(pool, size) {
+    if (size <= 0) return 0
+    const key = pool.route
+    const raw = rotationCursor.get(key) ?? 0
+    const cursor = ((raw % size) + size) % size
+    rotationCursor.set(key, (cursor + 1) % size)
+    return cursor
+  }
+
+  /**
+   * 按"轮转起点 + 权重表"排出候选。过滤：停用的、服务商已经被删掉的。
    *
    * model 是池的对外模型号时（常态），所有成员都是候选 —— 每个成员用自己的真实
    * 模型 id 发请求，上层只认一个号。
    *
    * 请求里带的是某个成员自己的模型号时（老会话、老配置里存着的号），把认得它的
    * 成员排在前面、其余成员跟在后面兜底：既尊重"点名"，又不会因为号对不上就把
-   * 半个池子搁在那儿不用。
+   * 半个池子搁在那儿不用。这种"点名"请求不参与轮转（用户就是要那个号）。
+   *
+   * @param {object} pool - 池定义。
+   * @param {string} [model] - 请求里带的模型号。
+   * @param {boolean} [advance] - 是否推进游标。只读查询（界面/状态）传 false，
+   *        否则浏览一次页面就把派工顺序带偏了。
    */
-  function orderedMembers(pool, model) {
+  function orderedMembers(pool, model, advance = true) {
     const all = pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))
     const wanted = asString(model, undefined)
-    if (wanted === undefined || wanted === pool.model) return [...all]
-    const matching = all.filter(member => member.model === wanted)
-    if (matching.length === 0 || matching.length === all.length) return [...all]
-    const rest = all.filter(member => member.model !== wanted)
-    return [...matching, ...rest]
+    // "点名"只在真正点名时才生效：请求里的模型号落在部分成员身上，才把那些成员提到
+    // 前面。如果每个成员的模型号都等于请求里那个号，那等于没点名（上层拿到的是池内
+    // 统一的模型号，认不出是哪一个）—— 这种情况必须照常轮转，不能退化成永远第 1 位。
+    if (wanted !== undefined && wanted !== pool.model) {
+      const matching = all.filter(member => member.model === wanted)
+      if (matching.length > 0 && matching.length < all.length) {
+        const rest = all.filter(member => member.model !== wanted)
+        return [...matching, ...rest]
+      }
+    }
+    if (all.length <= 1) return [...all]
+    // 关掉轮转就是彻底回到旧行为：不但不铺权重表，连游标都不动、不做旋转。
+    if (!rotationEnabled(pool)) return [...all]
+    const table = weightedOrder(all, all.map(m => m.weight))
+    if (table.length === 0) return [...all]
+    const cursor = advance ? takeCursor(pool, table.length) : 0
+    return rotateDedup(table, cursor)
+  }
+
+  /**
+   * 加权轮转：把 weight 真正接上。
+   *
+   * weight 表示「这个成员在一次完整轮转里被排到第一位的次数」。weight=1 的成员
+   * 排 1 次，weight=2 排 2 次，weight=0.5 排 0.5 次（折算成每两轮排一次）。
+   * 这样 deepseek-official 这类额度小的线可以写 0.5，open-design 这类主力写 2，
+   * 派工比例就真是 1:4，而不是靠人工反复调顺序。
+   *
+   * 折算方式：把所有人的 weight 乘 2 再取整当"名额"，铺成一张长表，游标在这张
+   * 长表上走 —— 比记浮点累加器简单，也不会因为浮点误差越走越偏。
+   */
+  function weightedOrder(all, weightList) {
+    const quotas = all.map((_member, i) => {
+      const w = Number.isFinite(weightList[i]) && weightList[i] > 0 ? weightList[i] : 1
+      // 每单位权重给 2 格，最小 1 格：weight 0.5 → 1 格，weight 1 → 2 格，weight 2 → 4 格。
+      return Math.max(1, Math.round(w * 2))
+    })
+    // 交错铺开，不能一个成员的名额连着排：连着排的话游标走一步还在同一个成员身上，
+    // 轮转等于没生效（第一版就是这么错的）。按"每人先分一格、分完再看谁还欠"的顺序
+    // 铺，得到 a,b,c,a,b,c… 这种既保住比例、又保证相邻两步一定换人的长表。
+    const slots = []
+    let remaining = quotas.reduce((sum, n) => sum + n, 0)
+    while (remaining > 0) {
+      for (let i = 0; i < all.length; i += 1) {
+        if (quotas[i] <= 0) continue
+        quotas[i] -= 1
+        remaining -= 1
+        slots.push(i)
+      }
+    }
+    if (slots.length === 0) return [...all]
+    return slots.map(index => all[index])
+  }
+
+  /**
+   * 在一张"候选长表"上取轮转起点：游标走一步，返回从该位置开始、去重后的候选序。
+   * 重复出现的成员第一次出现的位置生效，后面重复的跳过 —— 保证一个成员在一次
+   * 请求里只被安排一次机会（真正的重试由 maxAttempts 控制，不靠这张表重复）。
+   */
+  function rotateDedup(table, cursor) {
+    if (table.length === 0) return []
+    const start = ((cursor % table.length) + table.length) % table.length
+    const out = []
+    const seen = new Set()
+    for (let i = 0; i < table.length; i += 1) {
+      const member = table[(start + i) % table.length]
+      const key = `${member.provider}\u0000${member.label}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(member)
+    }
+    return out
   }
 
   /**
@@ -1153,7 +1262,8 @@ export function apply(ctx, rawConfig = {}) {
     delegateCapability(route, method, ...rest) {
       const pool = plugin.pool(route)
       if (pool === undefined) return undefined
-      for (const member of orderedMembers(pool, pool.model)) {
+      // 转发能力也是只读，不推进轮转游标。
+      for (const member of orderedMembers(pool, pool.model, false)) {
         const inner = plugin.innerFor(member.provider)
         const fn = inner === undefined ? undefined : inner[method]
         if (typeof fn !== 'function') continue
@@ -1492,6 +1602,8 @@ export function apply(ctx, rawConfig = {}) {
           model: member.model,
           enabled: member.enabled !== false,
           keyGroup: member.keyGroup,
+          // 轮转份数：1 = 正常，0.5 = 两轮才轮到一次，2 = 每轮抢两格。
+          weight: Number.isFinite(member.weight) && member.weight > 0 ? member.weight : 1,
           // available=false：这个服务商已经从 DSH 里删掉了，池子里还留着它。
           available,
           cooling: coolingNow,
@@ -1564,6 +1676,8 @@ export function apply(ctx, rawConfig = {}) {
           shell: shellKeyOf(pool),
           shellTitle: shellTitleOf(shellKeyOf(pool)),
           shareCooldown: pool.shareCooldown === true,
+          // 轮转开关要进快照：面板与工具能直接看见当前是分流还是顺序模式。
+          rotation: pool.rotation !== false,
           registered: registeredRoutes.includes(pool.route),
           readyCount: ready.length,
           coolingCount: cooling.length,
@@ -1780,6 +1894,15 @@ export function apply(ctx, rawConfig = {}) {
       pool.shareCooldown = share === true
       persist()
       return { route, shareCooldown: pool.shareCooldown }
+    },
+    /** 开关轮转分流（默认开）。关掉就等于回到"永远从第 1 位试"的旧行为。 */
+    setRotation(route, on) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      pool.rotation = on !== false
+      rotationCursor.delete(route)
+      persist()
+      return { route, rotation: pool.rotation }
     },
     /** 改这个池归属的壳子（纯显示分组，不影响路由）。空串 = 恢复按路由根自动归组。 */
     setShell(route, shell) {
@@ -2410,7 +2533,7 @@ export function apply(ctx, rawConfig = {}) {
 
     define({
       name: 'llm_pool_edit',
-      description: '改一个号池：改名、改"冷却是否与其他池共享"、整表替换成员（含顺序）、或者删掉这个号池。改成员顺序就是改试的顺序：排在前面的先试。',
+      description: '改一个号池：改名、改"冷却是否与其他池共享"、开关轮转分流、整表替换成员（含顺序）、或者删掉这个号池。默认开轮转：每个请求把轮到的成员转成第一位，负载平均分到每条活着的线上；关掉就回到"永远先试第 1 位"。',
       parameters: {
         type: 'object',
         properties: {
@@ -2419,9 +2542,10 @@ export function apply(ctx, rawConfig = {}) {
           model: { type: 'string', description: '对外的模型编号（池只暴露这一个号；改它会让原来指向旧号的会话需要重新选一次）' },
           shell: { type: 'string', description: '壳子名（纯界面分组，不影响路由）；空串表示恢复按路由自动归组' },
           shareCooldown: { type: 'boolean', description: 'true = 这个池与同 keyGroup 的其他池共享冷却；默认 false，各记各的' },
+          rotation: { type: 'boolean', description: 'true = 开轮转分流（默认）；false = 永远从第 1 位开始试' },
           members: {
             type: 'array',
-            description: '整表替换成员，顺序即优先级：每项 { provider, model, label?, keyGroup?, enabled?, reasoningEffort? }',
+            description: '整表替换成员，顺序即优先级：每项 { provider, model, label?, keyGroup?, enabled?, reasoningEffort?, weight? }。weight 是轮转时当头的份数，默认 1；额度小的线写 0.5，主力写 2',
             items: { type: 'object' },
           },
           reasoningLabel: { type: 'string', description: '要改思考档位的成员标签（配合 reasoningEffort）' },
@@ -2456,6 +2580,10 @@ export function apply(ctx, rawConfig = {}) {
         if (typeof args?.shareCooldown === 'boolean') {
           ops.setShare(pool.route, args.shareCooldown)
           changes.push('shareCooldown')
+        }
+        if (typeof args?.rotation === 'boolean') {
+          ops.setRotation(pool.route, args.rotation)
+          changes.push('rotation')
         }
         if (typeof args?.shell === 'string') {
           ops.setShell(pool.route, args.shell)

@@ -1081,7 +1081,9 @@ async function mountPlugin(config, inners, extra = {}) {
 
   sink.length = 0
   await collect(adapter.stream({ provider: 'pool', model: 'auto', messages: [] }))
-  eq('不选档位时仍按顺序先试 a', JSON.stringify(sink), '[["a",null]]')
+  // 不开档位时不做能力过滤：membre 顺序由轮转决定，谁当头都可能，但一定不发档位字段。
+  eq('不选档位时不发档位字段', sink[0][1] ?? null, null)
+  check('不选档位时两个成员都仍在候选里', ['a', 'b'].includes(sink[0][0]), `got=${sink[0][0]}`)
 }
 
 // 3v. 选了池里没人支持的档位：明确报错，不静默降级（降级会让人以为档位生效了）
@@ -1457,6 +1459,169 @@ async function mountPlugin(config, inners, extra = {}) {
   eq('并发去重只再发一次', calls, 2)
   eq('并发拿到同一条结论', r1.at, r2.at)
   mounted.dispose()
+}
+
+// ---------- 14. 轮转分流 ----------
+// 这一组盯的是真实踩过的坑：以前所有请求永远从第 1 位成员开始试，名义上 6 个成员、
+// 实际只有第 1 个在干活；第 1 个额度耗尽后每个请求都要先撞一次墙。
+
+// 14a. 三个成员轮流当第一位，负载平均落开
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, plugin, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }],
+    },
+    { a: tick('a'), b: tick('b'), c: tick('c') },
+  )
+  const adapter = registered.get('pool').adapter
+  for (let i = 0; i < 6; i += 1) {
+    await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  eq('轮转：6 次请求正好每个成员各当 2 次头', calls.join(','), 'a,b,c,a,b,c')
+  eq('轮转：游标按成员数转回来', plugin.orderedMembers(plugin.pool('pool'), undefined, false).map(m => m.label).join(','), 'a,b,c')
+  dispose()
+}
+
+// 14b. 第一位失败时仍然按顺序兜底，不会因为轮转丢掉重试能力
+{
+  const calls = []
+  const boom = fakeInner(async function* () {
+    calls.push('a')
+    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '余额不足' } } }
+  })
+  const good = fakeInner(async function* () {
+    calls.push('b')
+    yield { type: 'text-delta', index: 0, text: 'B' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: boom, b: good },
+  )
+  const adapter = registered.get('pool').adapter
+  eq('轮转：第一次轮到 a，失败后换到 b', textOf(await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))), 'B')
+  eq('轮转：a 和 b 都被试过', calls.join(','), 'a,b')
+  dispose()
+}
+
+// 14c. weight 真的接上了：weight 2 的成员当头的次数是 weight 1 的两倍
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      members: [
+        { provider: 'small', model: 'm', weight: 0.5 },
+        { provider: 'big', model: 'm', weight: 2 },
+      ],
+    },
+    { small: tick('small'), big: tick('big') },
+  )
+  const adapter = registered.get('pool').adapter
+  // 权重折算：small 0.5 → 1 格，big 2 → 4 格，长表 5 格，走 10 步让两个都转满两轮
+  for (let i = 0; i < 10; i += 1) {
+    await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  const smallCount = calls.filter(n => n === 'small').length
+  const bigCount = calls.filter(n => n === 'big').length
+  eq('加权：weight 2 的成员当头次数是 weight 0.5 的 4 倍', bigCount / smallCount, 4)
+  dispose()
+}
+
+// 14d. rotation:false 时回到旧行为（永远从第 1 位开始），给排查留后门
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', rotation: false, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: tick('a'), b: tick('b') },
+  )
+  const adapter = registered.get('pool').adapter
+  for (let i = 0; i < 4; i += 1) {
+    await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  eq('关掉轮转后每次都走第 1 位', calls.join(','), 'a,a,a,a')
+  dispose()
+}
+
+// 14e. 只读查询不能推进游标 —— 否则看一眼界面就把派工顺序带偏
+{
+  const { plugin, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }] },
+    { a: okInner('a'), b: okInner('b'), c: okInner('c') },
+  )
+  const pool = plugin.pool('pool')
+  const first = plugin.orderedMembers(pool, pool.model, false).map(m => m.label).join(',')
+  const second = plugin.orderedMembers(pool, pool.model, false).map(m => m.label).join(',')
+  eq('只读查询两次结果一致', second, first)
+  eq('只读查询不动游标，第一次派工仍从 a 开始', plugin.orderedMembers(pool, pool.model).map(m => m.label)[0], 'a')
+  dispose()
+}
+
+// 14f. 冷却中的成员被跳过时，轮转不会卡在它身上
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        calls.push('a-fail')
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '周额度已用完' } } }
+      }),
+      b: tick('b'),
+    },
+  )
+  const adapter = registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  calls.length = 0
+  // a 现在在冷却，游标即使转到它也应当被跳过、直接给 b
+  for (let i = 0; i < 4; i += 1) {
+    await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  eq('冷却的成员不再被撞', calls.filter(n => n === 'a-fail').length, 0)
+  eq('全都落到还活着的 b', calls.filter(n => n === 'b').length, 4)
+  dispose()
+}
+
+// 14g. 单成员池不轮转（没有意义，也不能崩）
+{
+  const { plugin, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('a') },
+  )
+  const pool = plugin.pool('pool')
+  eq('单成员池返回唯一成员', plugin.orderedMembers(pool, pool.model).length, 1)
+  eq('单成员池再取一次还是它', plugin.orderedMembers(pool, pool.model)[0].label, 'a')
+  dispose()
+}
+
+// 14h. 老配置里没有 rotation 字段 → 读出来是 true，不用改任何现有池就自动轮转
+{
+  const legacy = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }] }, 0)
+  eq('老配置默认开轮转', legacy.rotation, true)
+  const off = resolvePool({ route: 'p', rotation: false, members: [{ provider: 'a', model: 'm' }] }, 0)
+  eq('显式关掉才关', off.rotation, false)
 }
 
 rmSync(tmp, { recursive: true, force: true })
