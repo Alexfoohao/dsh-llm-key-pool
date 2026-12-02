@@ -442,16 +442,36 @@ if (probeButton !== undefined) {
   }
 }
 
-// 探针结论不再回显在表格里：检测结果只体现在状态列本身（可用 / 冷却），
-// 那一行小字已经去掉。这里断言它确实不出现，防止以后又被加回来。
-state.pools[0].members[0].probe = { status: 'ok', at: Date.now(), elapsedMs: 1234, sample: 'pong' }
-state.pools[0].members[1].probe = { status: 'fail', at: Date.now(), kind: 'quota', code: 'QUOTA', message: '还是用尽' }
+// 检测结论要回显在表格里，而且必须把「推理开没开」说清楚。
+// 旧设计把结论藏起来、只看状态列（可用/冷却），结果用户从「检测通过」误以为推理开了 ——
+// 而旧探针根本不发思考档位，压根测不出推理。现在三态必须都显示出来。
+state.pools[0].members[0].probe = {
+  status: 'ok', at: Date.now(), elapsedMs: 1234, effort: 'medium', reasoning: 'observed', reasoningChars: 42, sample: 'pong',
+}
+state.pools[0].members[1].probe = {
+  status: 'ok', at: Date.now(), elapsedMs: 900, effort: 'high', reasoning: 'silent',
+}
+state.pools[0].members[2].probe = {
+  status: 'ok', at: Date.now(), elapsedMs: 700, reasoning: 'not-applicable',
+}
 tree = render(Component)
 const probeTextAll = textsOf(tree).join(' ')
-check('不再渲染检测通过小字', !probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
-check('不再渲染检测未恢复小字', !probeTextAll.includes('检测未恢复'), probeTextAll.slice(0, 600))
-check('不再回显探针样本', !probeTextAll.includes('pong'), probeTextAll.slice(0, 600))
+check('渲染检测通过', probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
+check('推理确实开着时明说「推理已开」', probeTextAll.includes('推理已开'), probeTextAll.slice(0, 600))
+check('发了档位却没思考内容时明说「推理未生效」', probeTextAll.includes('推理未生效'), probeTextAll.slice(0, 600))
+check('不涉及推理时也说出来', probeTextAll.includes('不涉及推理'), probeTextAll.slice(0, 600))
+check('回显验的是哪一档', probeTextAll.includes('medium') && probeTextAll.includes('high'), probeTextAll.slice(0, 600))
 check('检测结论仍留在数据里', state.pools[0].members[0].probe.status === 'ok')
+
+// 检测失败也要说清楚失败原因和当时试的档位
+state.pools[0].members[1].probe = {
+  status: 'fail', at: Date.now(), kind: 'quota', code: 'QUOTA', message: '还是用尽', effort: 'medium',
+}
+tree = render(Component)
+const failText = textsOf(tree).join(' ')
+check('检测失败写出来', failText.includes('检测失败'), failText.slice(0, 600))
+check('失败原因翻成人话', failText.includes('额度用尽'), failText.slice(0, 600))
+check('失败也记下试过的档位', failText.includes('medium'), failText.slice(0, 600))
 
 // ---- 服务商下拉 ----
 const selects = findAll(tree, node => node.type === 'select')

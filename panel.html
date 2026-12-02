@@ -1068,6 +1068,51 @@ function renderPool(pool, index, total) {
     const detail = [usageDetail(member), successText]
       .filter(text => text !== '').join('\n')
 
+    // 上一次「检测」的结论。检测回答两件事：现在通不通、思考强度到底开没开。
+    // 第二件以前根本没测（旧探针明确删掉了 reasoningEffort），所以「检测通过」会被
+    // 误读成「推理开了」；现在结论带 reasoning 三态，必须原样说出来。
+    const probeLine = (() => {
+      const probe = member.probe
+      if (probe === undefined || probe === null) return null
+      if (probe.status === 'running') return { tone: 'dim', text: '检测中…', title: '正在真发一句最小请求' }
+      if (probe.status === 'ok') {
+        const ms = typeof probe.elapsedMs === 'number' ? `${probe.elapsedMs} ms` : ''
+        const effort = typeof probe.effort === 'string' ? probe.effort : ''
+        if (probe.reasoning === 'observed') {
+          return {
+            tone: 'ok',
+            text: `检测通过 ${ms} · 推理已开${effort === '' ? '' : `（${effort}）`}`,
+            title: `发了思考档位 ${effort}，上游确实回了思考内容（${probe.reasoningChars ?? '?'} 字），推理真的在跑`,
+          }
+        }
+        if (probe.reasoning === 'silent') {
+          return {
+            tone: 'warn',
+            text: `检测通过 ${ms} · 推理未生效${effort === '' ? '' : `（${effort}）`}`,
+            title: `档位 ${effort} 已经发出去、上游也接下了，但整轮没有回一点思考内容：这个号可能没真按思考模式跑，或者该模型这一档在服务端被降级了。连通性本身是好的（能回字＝额度还在）。`,
+          }
+        }
+        return {
+          tone: 'ok',
+          text: `检测通过 ${ms} · 不涉及推理`,
+          title: '这个服务商没声明思考档位，所以没有档位可发；它照常参与轮转，走自己的默认思考强度。',
+        }
+      }
+      if (probe.status === 'fail') {
+        const reason = probe.kind === 'quota' ? '额度用尽'
+          : probe.kind === 'auth' ? '密钥无效'
+            : probe.kind === 'rate' ? '限流'
+              : probe.kind === 'model' ? '模型不可用'
+                : (typeof probe.code === 'string' && probe.code !== '' ? probe.code : '检测失败')
+        return {
+          tone: 'bad',
+          text: `检测失败 · ${reason}${typeof probe.effort === 'string' ? `（试的是 ${probe.effort}）` : ''}`,
+          title: typeof probe.message === 'string' ? probe.message : '',
+        }
+      }
+      return null
+    })()
+
     // 思考档位：只有这个成员真的声明了档位时才给下拉，否则显示 —。
     const effortControl = (() => {
       const efforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
@@ -1168,6 +1213,15 @@ function renderPool(pool, index, total) {
         stats === ''
           ? document.createTextNode('')
           : el('div', { class: 'mono clip', title: detail, text: stats }),
+        // 检测结论：通不通 + 推理开没开。推理那一条最容易被误读成「检测通过＝推理开了」，
+        // 所以常驻显示、并和状态行用同一套颜色语义。
+        probeLine === null
+          ? document.createTextNode('')
+          : el('div', {
+            class: `mono clip clip-1 tone-${probeLine.tone}`,
+            title: probeLine.title,
+            text: probeLine.text,
+          }),
         member.series === undefined
           ? document.createTextNode('')
           : el('div', { class: 'mono', style: 'margin-top:4px' }, [

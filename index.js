@@ -275,14 +275,47 @@ const DEFAULT_ALLOWED_FAILS = {
   other: 30 * 1000,
 }
 
-/** 手动「检测」探针的最小请求：一句话，max_tokens 压到最低，能回字就说明额度还在。 */
-const PROBE_MAX_TOKENS = 8
+/**
+ * 手动「检测」探针的输出上限。
+ *
+ * 不能再压到 8 —— 检测要验证思考强度，而思考模型会先把额度花在推理上：上限太低时
+ * 推理还没吐完就被截断，上游一个字都回不来，于是被误判成「推理未生效(silent)」。
+ * 64 是"够跑一小段推理、又不会真花钱"的折中；检测是手动点击且有 5 秒节流的低频操作。
+ * 只想验连通性的场景由 maxTokens 之外的路径覆盖，不受影响。
+ */
+const PROBE_MAX_TOKENS = 64
 /** 一次探针的最长等待，避免上游卡死时界面一直转圈。 */
 const PROBE_TIMEOUT_MS = 30 * 1000
 /** 探针结果在状态里保留多久；过期后界面不再显示旧结论。 */
 const PROBE_RESULT_TTL_MS = 15 * 60 * 1000
 /** 同一个成员两次探针之间的最小间隔，防止连点刷爆额度。 */
 const PROBE_MIN_GAP_MS = 5 * 1000
+
+/**
+ * 探针该发哪一档思考强度。
+ *
+ * 「检测」要回答的是「这个号的推理到底开没开」，所以必须真的发一档出去、再看上游
+ * 有没有回思考内容 —— 只发请求不看档位是测不出来的。挑法按优先级：
+ *   1. 成员自己配了默认档 → 就用它（用户选了哪档就验哪档）；
+ *   2. 否则在它声明的档位里挑偏中间的那一档（跳过 off，那不是思考）；
+ *   3. 没声明档位 → 返回 undefined，请求里不带 reasoningEffort（发出去会被拒）。
+ * 为什么要"偏中间"：最低档很多上游会退回近似非思考模式，测不出真实开销；最高档
+ * 又容易把 maxTokens 全花在推理上。取中间是对"开没开"最敏感的一档。
+ */
+function pickProbeEffort(member, capacity) {
+  if (typeof member?.reasoningEffort === 'string' && member.reasoningEffort.length > 0) {
+    return member.reasoningEffort
+  }
+  const declared = capacity?.reasoning?.efforts
+  if (!Array.isArray(declared) || declared.length === 0) return undefined
+  const thinking = declared.filter(id => typeof id === 'string' && id.length > 0 && id !== 'off')
+  if (thinking.length === 0) return undefined
+  // 按 EFFORT_ORDER 排一遍再取中间，避免上游按字母序给档位导致取到奇怪的一档。
+  const ordered = EFFORT_ORDER.filter(id => thinking.includes(id))
+  const extra = thinking.filter(id => !EFFORT_ORDER.includes(id))
+  const list = [...ordered, ...extra]
+  return list[Math.floor(list.length / 2)]
+}
 
 /** 周额度文案。 */
 const WEEKLY_PATTERN = /(?:weekly|per[\s_-]*week|7[\s_-]*day|周额度|本周额度|每周(?:额度|上限|限额)|周上限|按周)/i
@@ -1860,9 +1893,12 @@ export function apply(ctx, rawConfig = {}) {
       writeState(config.statePath, state)
     },
     /**
-     * 手动检测一个成员「现在到底通不通」。和正式请求走同一个内部适配器，但：
+     * 手动检测一个成员「现在到底通不通」，并且**验证思考档位是不是真的生效**。
+     * 和正式请求走同一个内部适配器，但：
      *  - 不读冷却表 —— 被冷却的成员也能被点醒；
-     *  - 不带思考档位 —— 避开「未声明档位却被派 high」这类和额度无关的失败；
+     *  - 发一个思考档位（默认取成员自己配的档，没配就取它声明档位的中间那档），
+     *    并检查上游有没有真的回思考内容 —— 只发档位不看回显是测不出「推理到底
+     *    开没开」的：上游可以收下档位却按非思考模式答；
      *  - 只发一句最小请求，成功就清掉它的冷却（额度恢复了就立刻放回调度）。
      * 结果只存在内存里，界面据此显示，不落盘。
      */
@@ -1897,7 +1933,13 @@ export function apply(ctx, rawConfig = {}) {
         return finish({ status: 'error', code: 'NO_ADAPTER', message: '这个服务商当前没有适配器（可能已被删除）' })
       }
 
-      // 探针请求：一句话、关掉档位、压到最低输出、带上超时。
+      // 探针要按「这个成员声明了哪些档位」挑一档发出去，先把它自己的能力取回来。
+      // 正式请求会提前预热整池，但探针可能在池还没被请求过时就被点（比如刚装完插件、
+      // 或刚加进来的新成员），这时 capacityCache 是空的、挑不出档位，就会退化成
+      // 「不发档位」——那正好是这次要修掉的、测不出推理的旧行为。
+      await warmCapacity([{ members: [member] }])
+
+      // 探针请求：一句话、带上思考档位、压到最低输出、带上超时。
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
       if (typeof timer?.unref === 'function') timer.unref()
@@ -1908,7 +1950,11 @@ export function apply(ctx, rawConfig = {}) {
         maxTokens: PROBE_MAX_TOKENS,
         signal: controller.signal,
       }
-      delete request.reasoningEffort
+      // 探针要验证的就是思考档位，所以这一档必须发出去。优先用成员自己配的档，
+      // 没配就取它声明支持档位里偏中间的那一档（off 不算思考，跳过）。
+      const probeEffort = pickProbeEffort(member, capacityFor(member))
+      if (probeEffort === undefined) delete request.reasoningEffort
+      else request.reasoningEffort = probeEffort
 
       let text = ''
       let reasoning = ''
@@ -1950,7 +1996,20 @@ export function apply(ctx, rawConfig = {}) {
         // 正常结束就说明链路、鉴权、额度都通：清掉冷却，让它立刻回到轮转。
         plugin.markHealthy(pool, member)
         const sample = (text.length > 0 ? text : reasoning).slice(0, 24)
-        return finish({ status: 'ok', elapsedMs, ...(sample.length > 0 ? { sample } : {}) })
+        // 推理验证：发了档位却一点思考内容都没回来 → 上游收下了档位但没真按思考
+        // 模式跑。这不影响连通性（照样算健康、清冷却），但必须如实告诉用户，
+        // 否则「检测通过」会被误读成「推理开了」。
+        const reasoningState = probeEffort === undefined
+          ? 'not-applicable'
+          : (reasoning.length > 0 ? 'observed' : 'silent')
+        return finish({
+          status: 'ok',
+          elapsedMs,
+          ...(sample.length > 0 ? { sample } : {}),
+          ...(probeEffort === undefined ? {} : { effort: probeEffort }),
+          reasoning: reasoningState,
+          ...(reasoning.length > 0 ? { reasoningChars: reasoning.length } : {}),
+        })
       }
       if (failure === undefined) {
         // 流在 finish 之前就断了：按传输截断处理，不当成额度耗尽。
@@ -1967,6 +2026,7 @@ export function apply(ctx, rawConfig = {}) {
         message: scrubSecrets(typeof failure.message === 'string' ? failure.message : String(failure)).slice(0, 300),
         cooldownMs,
         elapsedMs,
+        ...(probeEffort === undefined ? {} : { effort: probeEffort }),
       })
     },
     /** 读一个成员最近一次探针结论；过期或没探过返回 undefined。 */

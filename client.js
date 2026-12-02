@@ -667,6 +667,58 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 「检测」这一行要给用户看什么。
+     *
+     * 检测回答两件事：这个号现在通不通、它的思考强度到底开没开。第二件是最容易被
+     * 误解的 —— 以前检测根本不发档位，所以「检测通过」被当成「推理开了」。现在结论里
+     * 带 reasoning 三态，必须原样说出来：
+     *   observed        → 发了某档，上游也确实回了思考内容（推理真的在跑）
+     *   silent          → 档位发出去了，但一点思考内容都没回（收下档位却没按思考跑）
+     *   not-applicable  → 这个服务商不声明档位，检测不涉及推理
+     */
+    function probeLine(member) {
+      const probe = member.probe
+      if (probe === undefined || probe === null) return null
+      if (probe.status === 'running') return { tone: 'dim', text: '检测中…', title: '正在真发一句最小请求' }
+      if (probe.status === 'ok') {
+        const ms = typeof probe.elapsedMs === 'number' ? `${probe.elapsedMs} ms` : ''
+        const effort = typeof probe.effort === 'string' ? probe.effort : ''
+        if (probe.reasoning === 'observed') {
+          return {
+            tone: 'ok',
+            text: `检测通过 ${ms} · 推理已开${effort === '' ? '' : `（${effort}）`}`,
+            title: `发了思考档位 ${effort}，上游确实回了思考内容（${probe.reasoningChars ?? '?'} 字），推理真的在跑${probe.sample ? `\n回显：${probe.sample}` : ''}`,
+          }
+        }
+        if (probe.reasoning === 'silent') {
+          return {
+            tone: 'warn',
+            text: `检测通过 ${ms} · 推理未生效${effort === '' ? '' : `（${effort}）`}`,
+            title: `档位 ${effort} 已经发出去、上游也接下了，但整轮没有回一点思考内容：这个号可能没真按思考模式跑，或者该模型这一档在服务端被降级了。连通性本身是好的（能回字＝额度还在）。`,
+          }
+        }
+        return {
+          tone: 'ok',
+          text: `检测通过 ${ms} · 不涉及推理`,
+          title: '这个服务商没声明思考档位，所以没有档位可发；它照常参与轮转，走自己的默认思考强度。',
+        }
+      }
+      if (probe.status === 'fail') {
+        const reason = probe.kind === 'quota' ? '额度用尽'
+          : probe.kind === 'auth' ? '密钥无效'
+            : probe.kind === 'rate' ? '限流'
+              : probe.kind === 'model' ? '模型不可用'
+                : (typeof probe.code === 'string' && probe.code !== '' ? probe.code : '检测失败')
+        return {
+          tone: 'bad',
+          text: `检测失败 · ${reason}${typeof probe.effort === 'string' ? `（试的是 ${probe.effort}）` : ''}`,
+          title: typeof probe.message === 'string' ? probe.message : '',
+        }
+      }
+      return null
+    }
+
+    /**
      * 输入框草稿：只在「后台值真的变了」时才同步回输入框。
      * 10 秒一次自动刷新会把 state 整个换掉，如果照着新值无条件 setDraft，
      * 正在打字的人会被打回上一个字。用 lastValue 记住上次见到的后台值，
@@ -925,6 +977,9 @@ window.__ModuleLoader__.load({
         const usageTip = [usageDetail(member), successText]
           .filter(text => text !== '').join('\n')
 
+        // 上一次「检测」的结论（含推理三态）。没有就整行不出现。
+        const probeInfo = probeLine(member)
+
         // 这个成员声明了哪些思考档位；没声明就显示 —，别给一个选了会失败的框。
         const efforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
         const effortCell = efforts.length === 0
@@ -990,6 +1045,13 @@ window.__ModuleLoader__.load({
             usage === ''
               ? null
               : h('div', { className: 'klp-mono klp-clip', title: usageTip }, usage),
+            // 检测结论：通不通 + 推理开没开。推理那一条最容易被误读，所以常驻显示。
+            probeInfo === null
+              ? null
+              : h('div', {
+                className: `klp-mono klp-clip klp-clip-1 klp-tone-${probeInfo.tone}`,
+                title: probeInfo.title,
+              }, probeInfo.text),
             // 最近 24 小时直方：这条线什么时候在干活、量有多大，一眼看完。
             member.series === undefined
               ? null

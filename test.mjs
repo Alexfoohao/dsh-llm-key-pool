@@ -1328,6 +1328,20 @@ async function mountPlugin(config, inners, extra = {}) {
 
 // ---------- 4. 手动检测（探针） ----------
 
+// 声明了思考档位的成员适配器：listModels/resolveModel 都会报出 efforts。
+function effortInner(script, efforts, defaultEffort) {
+  const inner = fakeInner(script)
+  inner.listModels = async () => [{
+    id: 'm', name: 'm',
+    reasoning: { efforts: efforts.map(id => ({ id, name: id })), ...(defaultEffort === undefined ? {} : { defaultEffort }) },
+  }]
+  inner.resolveModel = async (provider, model) => ({
+    provider, id: model, name: model,
+    reasoning: { efforts: efforts.map(id => ({ id, name: id })), ...(defaultEffort === undefined ? {} : { defaultEffort }) },
+  })
+  return inner
+}
+
 // 4a. 检测成功：清掉已有冷却，结论 ok，请求不带思考档位、压到最低输出
 {
   const seen = []
@@ -1350,8 +1364,9 @@ async function mountPlugin(config, inners, extra = {}) {
   eq('检测结论 ok', result.status, 'ok')
   eq('检测带回样例', result.sample, 'pong')
   eq('检测后冷却已清', plugin.snapshot('pool')[0].cooling, false)
-  eq('探针请求不带思考档位', seen[0].reasoningEffort, undefined)
-  eq('探针请求压了输出上限', seen[0].maxTokens, 8)
+  eq('未声明档位的成员，探针不发档位', seen[0].reasoningEffort, undefined)
+  eq('未声明档位时推理结论是 not-applicable', result.reasoning, 'not-applicable')
+  eq('探针请求压了输出上限（够跑一小段推理，不能小到把推理截断）', seen[0].maxTokens, 64)
   eq('快照行挂上探针结论', plugin.snapshot('pool')[0].probe.status, 'ok')
   mounted.dispose()
 }
@@ -1458,6 +1473,128 @@ async function mountPlugin(config, inners, extra = {}) {
   ])
   eq('并发去重只再发一次', calls, 2)
   eq('并发拿到同一条结论', r1.at, r2.at)
+  mounted.dispose()
+}
+
+// ---------- 4e. 检测要真的验「推理开没开」 ----------
+// 只发档位不看回显是测不出来的：上游可以收下 reasoningEffort 却按非思考模式答。
+// 所以探针必须①把档位发出去，②看上游有没有真的回思考内容。
+
+{
+  // 成员声明了多档，没配默认档 → 探针挑偏中间那档（跳过 off），上游回了思考内容
+  const seen = []
+  const withReasoning = effortInner(async function* (options) {
+    seen.push(options)
+    yield { type: 'reasoning-delta', index: 0, text: '让我想想……' }
+    yield { type: 'text-delta', index: 0, text: 'pong' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, ['off', 'low', 'medium', 'high'])
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: withReasoning },
+  )
+  const { plugin } = mounted
+  await plugin.warmCapacity(plugin.snapshotAll().length === 0 ? [] : [])
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+
+  eq('探针确实发了思考档位', seen[0].reasoningEffort, 'medium')
+  eq('探针把发的档位记进结论', result.effort, 'medium')
+  eq('上游回了思考内容 → 结论 observed', result.reasoning, 'observed')
+  check('记下了思考内容长度', typeof result.reasoningChars === 'number' && result.reasoningChars > 0,
+    `reasoningChars=${result.reasoningChars}`)
+  eq('连通性照样判 ok', result.status, 'ok')
+  mounted.dispose()
+}
+
+{
+  // 成员配了默认档 high → 优先验用户选的那一档，不是自己挑
+  const seen = []
+  const fixed = effortInner(async function* (options) {
+    seen.push(options)
+    yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, ['low', 'high'])
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm', reasoningEffort: 'high' }] },
+    { a: fixed },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('探针优先验成员自己配的档', seen[0].reasoningEffort, 'high')
+  eq('结论记下发的是 high', result.effort, 'high')
+  eq('只有思考内容也算 observed', result.reasoning, 'observed')
+  eq('只有思考内容也判连通 ok', result.status, 'ok')
+  mounted.dispose()
+}
+
+{
+  // 上游收下了档位，却一点思考内容都没回来 → 必须如实说 silent，
+  // 不能因为「连通性 ok」就让人以为推理开了
+  const seen = []
+  const silent = effortInner(async function* (options) {
+    seen.push(options)
+    yield { type: 'text-delta', index: 0, text: 'pong' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, ['low', 'medium', 'high'])
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: silent },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('档位照样发出去了', seen[0].reasoningEffort, 'medium')
+  eq('没回思考内容 → 结论 silent', result.reasoning, 'silent')
+  eq('连通性仍是 ok（能回字就说明额度在）', result.status, 'ok')
+  check('silent 时不带 reasoningChars', result.reasoningChars === undefined)
+  mounted.dispose()
+}
+
+{
+  // 只声明了 off（等于没开思考）→ 不发档位，结论 not-applicable，不误判成 silent
+  const seen = []
+  const offOnly = effortInner(async function* (options) {
+    seen.push(options)
+    yield { type: 'text-delta', index: 0, text: 'pong' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, ['off'])
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: offOnly },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('只支持 off 就不发档位', seen[0].reasoningEffort, undefined)
+  eq('结论是 not-applicable 而不是 silent', result.reasoning, 'not-applicable')
+  mounted.dispose()
+}
+
+{
+  // 检测失败时也要记下当时验的是哪一档，便于排查「是不是档位被拒」
+  const rejected = effortInner(async function* (options) {
+    yield {
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'UNSUPPORTED_REASONING_EFFORT', message: '该模型不支持 high' } },
+    }
+  }, ['low', 'medium', 'high'])
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: rejected },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('档位被拒时结论 fail', result.status, 'fail')
+  eq('失败结论也记发过的档位', result.effort, 'medium')
+  eq('失败码如实带回', result.code, 'UNSUPPORTED_REASONING_EFFORT')
   mounted.dispose()
 }
 
