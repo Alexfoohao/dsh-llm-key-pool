@@ -1342,7 +1342,7 @@ function effortInner(script, efforts, defaultEffort) {
   return inner
 }
 
-// 4a. 检测成功：清掉已有冷却，结论 ok，请求不带思考档位、压到最低输出
+// 4a. 检测成功：清掉「抖动类」冷却，结论 ok，请求压到最低输出
 {
   const seen = []
   const counting = fakeInner(async function* (options) {
@@ -1357,17 +1357,68 @@ function effortInner(script, efforts, defaultEffort) {
   const { plugin } = mounted
   const poolSnap = plugin.snapshotAll()[0]
   const memberSnap = plugin.snapshot('pool')[0]
-  plugin.cool(poolSnap, memberSnap, 'quota', { code: 'QUOTA', message: '用尽' })
+  plugin.cool(poolSnap, memberSnap, 'config', { code: 'X', message: '先冷却' })
   eq('检测前在冷却', plugin.snapshot('pool')[0].cooling, true)
 
   const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
   eq('检测结论 ok', result.status, 'ok')
   eq('检测带回样例', result.sample, 'pong')
-  eq('检测后冷却已清', plugin.snapshot('pool')[0].cooling, false)
+  eq('抖动类冷却检测通过后就清掉', plugin.snapshot('pool')[0].cooling, false)
   eq('未声明档位的成员，探针不发档位', seen[0].reasoningEffort, undefined)
   eq('未声明档位时推理结论是 not-applicable', result.reasoning, 'not-applicable')
   eq('探针请求压了输出上限（够跑一小段推理，不能小到把推理截断）', seen[0].maxTokens, 64)
   eq('快照行挂上探针结论', plugin.snapshot('pool')[0].probe.status, 'ok')
+  mounted.dispose()
+}
+
+// 4a-2. 额度类冷却：检测通过了也不许解封。
+// 探针是极小请求，能穿过去不等于正式请求也能穿过去 —— doubao 实测就是这样：
+// 周额度耗尽后探针拿到 117 字正常应答，正式请求仍然 429。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: '429: weekly usage quota exceeded, reset at 2026-12-07 00:00:00 +0800 CST',
+  })
+  const untilBefore = plugin.snapshot('pool')[0].coolingUntil
+
+  const result = await plugin.probeMember(poolSnap, memberSnap, { force: true })
+  eq('额度冷却下探针仍判通过（链路和推理是通的）', result.status, 'ok')
+  eq('额度冷却不因检测通过而解除', plugin.snapshot('pool')[0].cooling, true)
+  eq('额度冷却的恢复时刻没被改动', plugin.snapshot('pool')[0].coolingUntil, untilBefore)
+  mounted.dispose()
+}
+
+// 4a-3. 冷却只准延长不准缩短：一次瞬时抖动不能把长期额度冷却改短。
+// 真机上发生过：周额度冷却到 7 号，一次 30 秒超时把它覆盖成「半分钟后可用」，
+// 成员被放回轮转，正式请求连上又是 429。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: '429: weekly usage quota exceeded, reset at 2026-12-07 00:00:00 +0800 CST',
+  })
+  const weekly = plugin.snapshot('pool')[0]
+  const weeklyUntil = weekly.coolingUntil
+
+  // 随后一次瞬时失败（30 秒冷却），不得缩短上面那条周冷却。
+  const returned = plugin.cool(poolSnap, memberSnap, 'other', { code: 'ABORTED', message: 'Request was aborted' })
+  const after = plugin.snapshot('pool')[0]
+  eq('瞬时失败没有缩短周冷却', after.coolingUntil, weeklyUntil)
+  eq('瞬时失败后仍然是周冷却（不显示成抖动）', after.lastKind, 'weekly')
+  eq('返回的冷却时长按实际剩余算，不是那 30 秒', returned > 60 * 1000, true)
   mounted.dispose()
 }
 

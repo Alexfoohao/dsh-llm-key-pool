@@ -276,6 +276,13 @@ const DEFAULT_ALLOWED_FAILS = {
 }
 
 /**
+ * 额度类冷却：这几种失败意味着「上游不给额度了」，不是「这条线现在抖」。
+ * 它们的恢复时刻只由上游决定，本地任何一次成功都推不翻它 —— 探针的小请求
+ * 能穿过去，不代表正式请求也能穿过去（doubao 实测就是这样）。
+ */
+const QUOTA_KINDS = new Set(['weekly', 'window', 'quota'])
+
+/**
  * 手动「检测」探针的输出上限。
  *
  * 不能再压到 8 —— 检测要验证思考强度，而思考模型会先把额度花在推理上：上限太低时
@@ -1810,6 +1817,15 @@ export function apply(ctx, rawConfig = {}) {
       if (retryAfter !== undefined) ms = Math.min(Math.max(ms, retryAfter), ms * 2)
       const previous = state.groups[group] ?? {}
       const at = now
+      // 冷却只准延长、不准缩短。一次 30 秒的瞬时抖动如果能把「周额度耗尽到 7 号」
+      // 覆盖成「半分钟后就能用」，成员会被错误地放回轮转，正式请求一连上又是 429，
+      // 整轮就卡在那儿。所以新算出的时长比原有剩余冷却短时，保留原有的那条，
+      // 连同它的 kind/code/message 一起保留 —— 否则界面会显示「瞬时抖动」却挂着
+      // 一个一周后的恢复时间，自相矛盾。
+      const previousUntil = typeof previous.blockedUntil === 'number' && previous.blockedUntil > now
+        ? previous.blockedUntil
+        : 0
+      const keepPrevious = previousUntil > now + ms
       // 统计必须原样带过来。以前这里重建记录时只保留失败字段，导致「攒了九千次
       // 成功、统计里还是 requests=1」这种假数字 —— 统计和冷却账本同住一条记录，
       // 谁重建这条记录，谁就得负责把统计搬过去。
@@ -1817,28 +1833,47 @@ export function apply(ctx, rawConfig = {}) {
       stats.fail += 1
       stats.today.fail += 1
       stats.causes[kind] = (stats.causes[kind] ?? 0) + 1
-      state.groups[group] = {
-        blockedUntil: now + ms,
-        kind,
-        code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
-        message: scrubSecrets(failure?.message).slice(0, 400),
-        label: member.label,
-        pool: pool.route,
-        failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
-        okCount: typeof previous.okCount === 'number' ? previous.okCount : 0,
-        lastFailureAt: now,
-        ...(typeof previous.lastOkAt === 'number' ? { lastOkAt: previous.lastOkAt } : {}),
-        stats,
-      }
+      state.groups[group] = keepPrevious
+        ? {
+            ...previous,
+            failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
+            lastFailureAt: now,
+            stats,
+          }
+        : {
+            blockedUntil: now + ms,
+            kind,
+            code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
+            message: scrubSecrets(failure?.message).slice(0, 400),
+            label: member.label,
+            pool: pool.route,
+            failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
+            okCount: typeof previous.okCount === 'number' ? previous.okCount : 0,
+            lastFailureAt: now,
+            ...(typeof previous.lastOkAt === 'number' ? { lastOkAt: previous.lastOkAt } : {}),
+            stats,
+          }
       writeState(config.statePath, state)
-      return ms
+      // 保留原冷却时，返回的必须是「实际上还会被挡多久」，否则界面会按这次
+      // 短失败显示一个 30 秒的倒计时，跟真实的恢复时刻对不上。
+      return keepPrevious ? previousUntil - now : ms
     },
-    /** 一次成功：清掉冷却，保留最后一次失败的痕迹便于排查。 */
-    markHealthy(pool, member) {
+    /**
+     * 一次成功：清掉冷却，保留最后一次失败的痕迹便于排查。
+     *
+     * `options.keepQuota` 给探针用：探针发的是极小请求，能穿过的额度限制
+     * 不等于正式请求也能穿过。doubao 实测过这一条 —— 周额度耗尽后，探针
+     * 偶尔还能拿到一次 117 字的正常应答，但正式请求仍然 429。所以探针成功
+     * 只证明「链路通、推理在跑」，不代表额度回来了，遇到额度类冷却就不解。
+     */
+    markHealthy(pool, member, options = {}) {
       const group = groupKeyOf(pool, member)
       const previous = state.groups[group] ?? {}
-      const wasBlocked = typeof previous.blockedUntil === 'number' && previous.blockedUntil > Date.now()
       const at = Date.now()
+      const blocked = typeof previous.blockedUntil === 'number' && previous.blockedUntil > at
+      const quotaBlocked = blocked && QUOTA_KINDS.has(previous.kind)
+      const keepBlock = options.keepQuota === true && quotaBlocked
+      const wasBlocked = blocked && !keepBlock
       const stats = rollDay(normalizeStats(previous.stats), at)
       stats.ok += 1
       stats.today.ok += 1
@@ -1849,11 +1884,13 @@ export function apply(ctx, rawConfig = {}) {
         // 同上：重建记录必须把统计搬过去，否则每成功一次统计就回一次原点。
         stats,
       }
+      // 保留额度冷却时，blockedUntil 必须一起搬过来，否则等于悄悄解封。
+      if (keepBlock) entry.blockedUntil = previous.blockedUntil
       for (const key of ['kind', 'code', 'message', 'lastFailureAt', 'label', 'pool']) {
         if (previous[key] !== undefined) entry[key] = previous[key]
       }
       state.groups[group] = entry
-      if (wasBlocked) writeState(config.statePath, state)
+      if (wasBlocked || keepBlock) writeState(config.statePath, state)
     },
     /**
      * 记一次请求的用量：token、缓存命中、首字延迟、生成速度。
@@ -1993,11 +2030,14 @@ export function apply(ctx, rawConfig = {}) {
 
       const elapsedMs = Date.now() - startedAt
       if (failure === undefined && sawFinish) {
-        // 正常结束就说明链路、鉴权、额度都通：清掉冷却，让它立刻回到轮转。
-        plugin.markHealthy(pool, member)
+        // 正常结束说明链路、鉴权、推理都通，可以清掉「抖动类」冷却让它回到轮转。
+        // 但额度类冷却不清：探针是极小请求，能穿过去不等于正式请求也能穿过去。
+        // doubao 上实测过 —— 周额度耗尽后探针照样拿到 117 字正常应答，正式请求
+        // 仍然 429。清了就等于把一个用不了的成员放回调度，整轮又要卡住。
+        plugin.markHealthy(pool, member, { keepQuota: true })
         const sample = (text.length > 0 ? text : reasoning).slice(0, 24)
         // 推理验证：发了档位却一点思考内容都没回来 → 上游收下了档位但没真按思考
-        // 模式跑。这不影响连通性（照样算健康、清冷却），但必须如实告诉用户，
+        // 模式跑。这不影响连通性（照样算健康、清抖动冷却），但必须如实告诉用户，
         // 否则「检测通过」会被误读成「推理开了」。
         const reasoningState = probeEffort === undefined
           ? 'not-applicable'
