@@ -90,6 +90,47 @@ function usageSample(usage, startedAt, firstChunkAt, endedAt) {
   return sample
 }
 
+// ---------- 失败对象规范化 ----------
+
+/**
+ * DSH 会话日志对失败对象是**白名单 + 严格类型**校验：只认
+ * message / code / status / providerRetryAfterMs / requestId，多一个键就整条
+ * 事件拒收；status 必须是 100..599 的整数，providerRetryAfterMs 必须是正有限
+ * 数，其余一律非空字符串。号池把成员适配器的失败原样往上传，而成员可能是第三方
+ * 适配器（pi-ai、中转站 SDK 等），它们的 failure 上常年挂着 `cause`、`error`、
+ * `body`、`data`、`retryable` 这类额外字段 —— 一旦原样透传，上层写 llm/retry
+ * 记录时就会抛 "carries non-JSON-serializable data"，整轮对话直接判死。
+ *
+ * 所以出口统一过这一道：只留合法字段，越界的丢掉，message/code 缺失或为空时
+ * 补一个安全的默认值。返回的对象永远可以被 DSH 写进会话日志。
+ *
+ * @param {unknown} failure - 成员适配器给的失败原因（可能是任意形状）。
+ * @param {object} [fallback] - 缺 message/code 时用的兜底文案与代号。
+ * @returns {{message: string, code: string, status?: number, providerRetryAfterMs?: number, requestId?: string}}
+ */
+export function safeFailure(failure, fallback = {}) {
+  const source = failure !== null && typeof failure === 'object' ? failure : {}
+  const rawMessage = source.message
+  const rawCode = source.code
+  let message = typeof rawMessage === 'string' ? rawMessage : ''
+  if (message.length === 0) {
+    message = typeof fallback.message === 'string' && fallback.message.length > 0
+      ? fallback.message
+      : '号池成员返回了无法识别的失败原因'
+  }
+  let code = typeof rawCode === 'string' ? rawCode : ''
+  if (code.length === 0) code = typeof fallback.code === 'string' && fallback.code.length > 0 ? fallback.code : 'UNKNOWN'
+
+  const out = { message, code }
+  const status = source.status
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) out.status = status
+  const retryAfter = source.providerRetryAfterMs
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) out.providerRetryAfterMs = retryAfter
+  const requestId = source.requestId
+  if (typeof requestId === 'string' && requestId.length > 0) out.requestId = requestId
+  return out
+}
+
 // ---------- 统计口径 ----------
 
 /**
@@ -751,6 +792,14 @@ class KeyPoolAdapter {
   /**
    * 让 dsh-llm-retry 在"所有成员都冷却"时继续重试：额度、限流、鉴权都纳入可
    * 重试集合，重试次数按成员数放大 —— 冷却结束后的那次重试就会成功。
+   *
+   * 这里的形状必须和 ResolvedNormalRetryPolicy 逐字段对齐：退避三件套
+   * （initialDelayMs / maxDelayMs / jitterRatio）是**顶层**字段，不是嵌套的
+   * `backoff` 对象。写成嵌套时 dsh-llm-retry 的 localDelay 读到 undefined，
+   * `undefined * 2 ** n` 得到 NaN，于是它把 delayMs: NaN 写进 llm/retry 记录；
+   * 会话日志拒绝非有限数字，抛 "llm/retry carries non-JSON-serializable data"，
+   * 整轮对话直接判死 —— 这正是"号池在冷却期把 Bot 打死"的根因。
+   * 值本身也再兜一层：任何非有限或非正数都退回安全默认，绝不让 NaN 出这个函数。
    */
   providerRetryPolicy(route) {
     const pool = this.plugin.pool(route)
@@ -770,7 +819,9 @@ class KeyPoolAdapter {
         'TRANSPORT',
         'STREAM_CLOSED',
       ],
-      backoff: { initialDelayMs: 1000, maxDelayMs: 30000, jitterRatio: 0.2 },
+      initialDelayMs: 1000,
+      maxDelayMs: 30000,
+      jitterRatio: 0.2,
     }
   }
 
@@ -1034,7 +1085,7 @@ class KeyPoolAdapter {
       }
 
       if (signal?.aborted) {
-        yield { type: 'finish', reason: { kind: 'aborted', failure } }
+        yield { type: 'finish', reason: { kind: 'aborted', failure: safeFailure(failure) } }
         return
       }
 
@@ -1053,7 +1104,7 @@ class KeyPoolAdapter {
 
       if (emitted) {
         // 已经把半截内容给了用户，不能重来；这次失败交给上层，下一轮换成员。
-        yield { type: 'finish', reason: { kind: 'error', failure } }
+        yield { type: 'finish', reason: { kind: 'error', failure: safeFailure(failure) } }
         return
       }
       lastFailure = failure
@@ -1064,7 +1115,9 @@ class KeyPoolAdapter {
       message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}，其余没有匹配 model "${options.model}" 的成员`,
       code: 'QUOTA',
     }
-    yield { type: 'finish', reason: { kind: 'error', failure: finalFailure } }
+    // 最后这条 finish 同样要过出口规范化：lastFailure 来自成员适配器，可能带
+    // 第三方字段，直接往上传会让上层写 llm/retry 时整条事件被拒收。
+    yield { type: 'finish', reason: { kind: 'error', failure: safeFailure(finalFailure) } }
   }
 }
 

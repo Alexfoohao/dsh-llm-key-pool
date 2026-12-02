@@ -1,7 +1,7 @@
 // 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
-import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage, scrubSecrets } from './index.js'
+import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1622,6 +1622,226 @@ async function mountPlugin(config, inners, extra = {}) {
   eq('老配置默认开轮转', legacy.rotation, true)
   const off = resolvePool({ route: 'p', rotation: false, members: [{ provider: 'a', model: 'm' }] }, 0)
   eq('显式关掉才关', off.rotation, false)
+}
+
+// ---------- 15. 重试策略形状（llm/retry 序列化错误的根因） ----------
+
+// DSH 的 dsh-llm-retry 里 localDelay 原文：只读顶层三件套。
+function dshLocalDelay(config, retry, random) {
+  const exponent = Math.min(retry - 1, 1024)
+  const exponential = Math.min(config.initialDelayMs * 2 ** exponent, config.maxDelayMs)
+  const jitter = 1 - config.jitterRatio + 2 * config.jitterRatio * random()
+  return Math.min(exponential * jitter, config.maxDelayMs)
+}
+
+{
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: okInner('a'), b: okInner('b') },
+  )
+  const policy = registered.get('pool').adapter.providerRetryPolicy('pool')
+
+  eq('重试策略/mode 是 normal', policy.mode, 'normal')
+  check('重试策略/没有嵌套 backoff 对象', policy.backoff === undefined,
+    `backoff=${JSON.stringify(policy.backoff)}`)
+  check('重试策略/退避三件套在顶层',
+    typeof policy.initialDelayMs === 'number'
+    && typeof policy.maxDelayMs === 'number'
+    && typeof policy.jitterRatio === 'number')
+  check('重试策略/顶层数值全部有限且合法',
+    Number.isFinite(policy.initialDelayMs) && policy.initialDelayMs > 0
+    && Number.isFinite(policy.maxDelayMs) && policy.maxDelayMs > 0
+    && Number.isFinite(policy.jitterRatio) && policy.jitterRatio >= 0 && policy.jitterRatio <= 1,
+    JSON.stringify(policy))
+  check('重试策略/maxRetries 是正整数', Number.isInteger(policy.maxRetries) && policy.maxRetries > 0,
+    `maxRetries=${policy.maxRetries}`)
+  check('重试策略/retryableCodes 非空字符串数组',
+    Array.isArray(policy.retryableCodes) && policy.retryableCodes.length > 0
+    && policy.retryableCodes.every(code => typeof code === 'string' && code.length > 0))
+
+  // 这一条是真正的护栏：把策略喂进 DSH 的算法，delayMs 必须是有限数。
+  // 旧实现返回嵌套 backoff，这里会得到 NaN，而 NaN 会被会话日志判为不可序列化。
+  for (const retry of [1, 2, 3, 8, 64]) {
+    const delay = dshLocalDelay(policy, retry, () => 0.5)
+    check(`重试策略/第 ${retry} 次的 delayMs 有限（旧实现在这里得到 NaN）`,
+      Number.isFinite(delay) && delay >= 0, `delayMs=${delay}`)
+  }
+  const capped = dshLocalDelay(policy, 1024, () => 1)
+  check('重试策略/延迟封顶不超过 maxDelayMs', capped <= policy.maxDelayMs, `capped=${capped}`)
+
+  // 字段集合必须和 ResolvedNormalRetryPolicy 完全一致，多一个少一个都不行。
+  const expectedKeys = ['initialDelayMs', 'jitterRatio', 'maxDelayMs', 'maxRetries', 'mode', 'retryableCodes']
+  eq('重试策略/字段集合与 ResolvedNormalRetryPolicy 一致',
+    JSON.stringify(Object.keys(policy).sort()), JSON.stringify(expectedKeys))
+
+  // 池不存在时也要给出合法策略，不能抛、不能返回 NaN。
+  const orphan = registered.get('pool').adapter.providerRetryPolicy('no-such-route')
+  check('重试策略/未知路由也返回合法有限值',
+    Number.isFinite(dshLocalDelay(orphan, 1, () => 0.5))
+    && orphan.maxRetries > 0, JSON.stringify(orphan))
+  dispose()
+}
+
+{
+  // 成员很多的池：maxRetries 会放大，延迟仍必须有限。
+  const members = Array.from({ length: 8 }, (_, i) => ({ provider: `p${i}`, model: 'm' }))
+  const inners = Object.fromEntries(members.map((m, i) => [m.provider, okInner(`p${i}`)]))
+  const { registered, dispose } = await mountPlugin({ route: 'pool', members }, inners)
+  const policy = registered.get('pool').adapter.providerRetryPolicy('pool')
+  eq('重试策略/8 成员池 maxRetries 放大到 16', policy.maxRetries, 16)
+  check('重试策略/8 成员池延迟仍有限',
+    Number.isFinite(dshLocalDelay(policy, 1, () => 0.5)), JSON.stringify(policy))
+  dispose()
+}
+
+{
+  // 单成员池：maxRetries 的下限 3 仍然生效。
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('a') },
+  )
+  const policy = registered.get('pool').adapter.providerRetryPolicy('pool')
+  eq('重试策略/单成员池 maxRetries 至少 3', policy.maxRetries, 3)
+  dispose()
+}
+
+// ---------- 16. 出口失败对象规范化（llm/retry 拒收的第二个入口） ----------
+
+// 会话日志对 failure 是白名单 + 严格类型：只认这五个键，多一个就整条事件拒收。
+const FAILURE_KEYS = new Set(['message', 'code', 'status', 'providerRetryAfterMs', 'requestId'])
+function assertLegalFailure(failure) {
+  if (failure === null || typeof failure !== 'object') return 'not an object'
+  const extra = Object.keys(failure).filter(key => !FAILURE_KEYS.has(key))
+  if (extra.length > 0) return `unexpected keys ${JSON.stringify(extra)}`
+  if (typeof failure.message !== 'string' || failure.message.length === 0) return 'message 不是非空字符串'
+  if (typeof failure.code !== 'string' || failure.code.length === 0) return 'code 不是非空字符串'
+  if (failure.status !== undefined) {
+    if (!Number.isInteger(failure.status) || failure.status < 100 || failure.status > 599) return `status 越界 ${failure.status}`
+  }
+  if (failure.providerRetryAfterMs !== undefined) {
+    if (!Number.isFinite(failure.providerRetryAfterMs) || failure.providerRetryAfterMs <= 0) return 'providerRetryAfterMs 非法'
+  }
+  if (failure.requestId !== undefined) {
+    if (typeof failure.requestId !== 'string' || failure.requestId.length === 0) return 'requestId 非法'
+  }
+  return undefined
+}
+
+{
+  // 第三方适配器的 failure 上常挂 cause / body / data / retryable 这类字段。
+  const dirty = {
+    code: 'HTTP_429',
+    message: '额度已用尽',
+    status: 429,
+    providerRetryAfterMs: 5000,
+    cause: new Error('嵌套错误'),
+    body: { raw: 'x'.repeat(64) },
+    data: { retry_after: 5 },
+    retryable: true,
+    headers: { 'x-ratelimit-remaining': '0' },
+  }
+  const safe = safeFailure(dirty)
+  check('出口/第三方多余字段被丢掉', assertLegalFailure(safe) === undefined, assertLegalFailure(safe))
+  eq('出口/保留 message', safe.message, '额度已用尽')
+  eq('出口/保留 code', safe.code, 'HTTP_429')
+  eq('出口/保留合法 status', safe.status, 429)
+  eq('出口/保留合法 providerRetryAfterMs', safe.providerRetryAfterMs, 5000)
+
+  // 越界值与非法类型同样要挡掉，不能让它们混出去。
+  const outOfRange = safeFailure({
+    code: 'X', message: 'm', status: 99, providerRetryAfterMs: -1, requestId: '',
+  })
+  check('出口/越界 status 被丢弃', outOfRange.status === undefined)
+  check('出口/负数 retryAfter 被丢弃', outOfRange.providerRetryAfterMs === undefined)
+  check('出口/空 requestId 被丢弃', outOfRange.requestId === undefined)
+  check('出口/越界值整体仍合法', assertLegalFailure(outOfRange) === undefined, assertLegalFailure(outOfRange))
+
+  const nanStatus = safeFailure({ code: 'X', message: 'm', status: Number.NaN, providerRetryAfterMs: Number.NaN })
+  check('出口/NaN 字段被丢弃', assertLegalFailure(nanStatus) === undefined, assertLegalFailure(nanStatus))
+
+  // message / code 缺失或为空时补默认值，绝不能给出空串。
+  for (const [name, input] of [
+    ['null', null],
+    ['undefined', undefined],
+    ['空对象', {}],
+    ['空串', { code: '', message: '' }],
+    ['错误类型', { code: 42, message: { text: 'boom' } }],
+    ['字符串', 'just a string'],
+  ]) {
+    const fixed = safeFailure(input)
+    check(`出口/${name} 也给出合法对象`, assertLegalFailure(fixed) === undefined, assertLegalFailure(fixed))
+  }
+  eq('出口/兜底 code 是 UNKNOWN', safeFailure({}).code, 'UNKNOWN')
+  check('出口/兜底 message 非空', safeFailure({}).message.length > 0)
+}
+
+{
+  // 端到端：成员适配器返回带多余字段的失败，号池发出的 finish 必须干净。
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'QUOTA',
+              message: '周额度已用完',
+              status: 429,
+              cause: new Error('inner'),
+              body: 'raw-body',
+              retryable: true,
+            },
+          },
+        }
+      }),
+    },
+  )
+  const chunks = await collect(registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'm', messages: [],
+  }))
+  const finish = chunks.at(-1)
+  eq('出口/端到端最后一块是 finish', finish.type, 'finish')
+  const emitted = finish.reason.failure
+  check('出口/端到端 failure 只剩合法字段', assertLegalFailure(emitted) === undefined, assertLegalFailure(emitted))
+  eq('出口/端到端保留了原始 code', emitted.code, 'QUOTA')
+  dispose()
+}
+
+{
+  // 全部成员都在冷却时走 lastFailure 那条路，同样必须干净。
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'QUOTA', message: '余额不足', status: 402,
+              cause: new Error('inner'), data: { x: 1 }, extra: 'noise',
+            },
+          },
+        }
+      }),
+    },
+  )
+  const adapter = registered.get('pool').adapter
+  const first = await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const firstFailure = first.at(-1).reason.failure
+  check('出口/首次失败也干净', assertLegalFailure(firstFailure) === undefined, assertLegalFailure(firstFailure))
+  // 现在唯一成员在冷却，再请求一次会走"没有可用成员"那条收尾。
+  const second = await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const last = second.at(-1)
+  eq('出口/全冷却时也以 finish 收尾', last.type, 'finish')
+  check('出口/全冷却时的 failure 干净', assertLegalFailure(last.reason.failure) === undefined,
+    assertLegalFailure(last.reason.failure))
+  check('出口/全冷却时报的是号池自己的原因',
+    last.reason.failure.message.includes('没有可用成员') || last.reason.failure.code === 'QUOTA',
+    JSON.stringify(last.reason.failure))
+  dispose()
 }
 
 rmSync(tmp, { recursive: true, force: true })
