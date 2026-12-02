@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 // 客户端插件离线自测：不打开浏览器，用最小的 React 运行时把 client.js 真跑一遍。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test-client.mjs
 //
@@ -63,6 +64,18 @@ const React = {
   useCallback(fn) {
     frame.cursor += 1
     return fn
+  },
+  // 只要「跨渲染保留同一个对象」这一点，够 useDraft 用了。
+  useRef(initial) {
+    const entry = frame
+    const index = entry.cursor
+    entry.cursor += 1
+    if (index >= entry.hooks.length) entry.hooks[index] = { current: initial }
+    return entry.hooks[index]
+  },
+  useMemo(fn) {
+    frame.cursor += 1
+    return fn()
   },
 }
 
@@ -466,6 +479,151 @@ if (providerSelect !== undefined) {
   check('接口挂了显示提示而不是崩溃', brokenText.includes('连不上号池服务'), brokenText.slice(0, 200))
 }
 
+// 实心按钮可读性：底色取主题强调色后，文字必须是对比度高的那一个。
+// 这条防的是「白底白字」——深色模式下把浅色墨色当底色、又用固定白色当文字色。
+// 做法：直接从 client.js 源码里取出 onInk / solidStyle 两个函数，用真实主题色跑。
+{
+  const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const grab = (name) => {
+    const start = source.indexOf(`function ${name}(`)
+    if (start < 0) return null
+    let depth = 0
+    let i = source.indexOf('{', start)
+    const from = i
+    for (; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1
+      else if (source[i] === '}') { depth -= 1; if (depth === 0) break }
+    }
+    return source.slice(start, i + 1)
+  }
+  const onInkSrc = grab('onInk')
+  const solidSrc = grab('solidStyle')
+  const shiftSrc = grab('shift')
+  const readableSrc = grab('readable')
+  check('client.js 里有 onInk', onInkSrc !== null)
+  check('client.js 里有 solidStyle', solidSrc !== null)
+  check('client.js 里有 shift', shiftSrc !== null)
+  check('client.js 里有 readable', readableSrc !== null)
+
+  const onInk = new Function(`${onInkSrc}; return onInk`)()
+  const helpers = new Function(`${shiftSrc}; ${readableSrc}; return { shift, readable }`)()
+
+  const relativeLuminance = (hex) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '')
+    if (!m) return null
+    const n = parseInt(m[1], 16)
+    const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+    return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+  }
+  const contrast = (a, b) => {
+    const la = relativeLuminance(a)
+    const lb = relativeLuminance(b)
+    if (la === null || lb === null) return null
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+
+  // 用户这台机器自建主题「黑白（我的）」的两个强调色，加上默认蓝。
+  // 每种底色都必须拿到「白字或深字里更高的那个」，且不低于 4.2:1
+  // （WCAG AA 正文是 4.5，按钮粗体大字是 3；这里按 4.2 卡，够用且不会因四舍五入误报）。
+  const cases = [
+    ['深绿（深色主题）', '#0eb961'],
+    ['纯黑（浅色主题）', '#0d0d0d'],
+    ['默认蓝', '#4d6bfe'],
+    ['亮蓝', '#1e86ff'],
+    ['浅灰白', '#f4f4f4'],
+    ['警示红', '#ec1313'],
+    ['纯白', '#ffffff'],
+  ]
+  for (const [label, accent] of cases) {
+    const ink = onInk(accent)
+    check(`${label}：字色是黑白之一`, ink === '#ffffff' || ink === '#141414', `got ${ink}`)
+    const picked = contrast(accent, ink)
+    const other = contrast(accent, ink === '#ffffff' ? '#141414' : '#ffffff')
+    check(`${label}：选的是对比度更高的那个`, picked !== null && other !== null && picked >= other - 0.01,
+      `${accent} 选了 ${ink}（${picked?.toFixed(2)}:1），另一个是 ${other?.toFixed(2)}:1`)
+    check(`${label}：对比度不低于 4.2:1`, picked !== null && picked >= 4.2,
+      `${accent} 配 ${ink} 只有 ${picked === null ? '算不出' : picked.toFixed(2)}:1`)
+  }
+
+  // solidStyle 用真状态跑一遍：底色必须等于强调色，字色不能等于底色。
+  const makeSolid = () => new Function('window', 'onInk', 'shift', 'readable', `${solidSrc}; return solidStyle`)(undefined, onInk, helpers.shift, helpers.readable)
+  const solidStyle = makeSolid()
+  const theme = {
+    known: true, id: 'my-mx41z8u5pipz', mode: 'dark',
+    light: { bg: '#ffffff', card: '#ffffff', text: '#0d0d0d', accent: '#0d0d0d' },
+    dark: { bg: '#000000', card: '#0b0b0b', text: '#f2f2f2', accent: '#0eb961' },
+  }
+  const dark = solidStyle(theme)
+  check('深色下算出了按钮底色', dark?.['--klp-solid-fill'] === '#0eb961', JSON.stringify(dark?.['--klp-solid-fill']))
+  check('深色下按钮字色不是白色', dark?.['--klp-solid-ink'] === '#141414', JSON.stringify(dark?.['--klp-solid-ink']))
+  const light = solidStyle({ ...theme, mode: 'light' })
+  check('浅色下算出了按钮底色', light?.['--klp-solid-fill'] === '#0d0d0d', JSON.stringify(light?.['--klp-solid-fill']))
+  check('浅色下按钮用白字', light?.['--klp-solid-ink'] === '#ffffff', JSON.stringify(light?.['--klp-solid-ink']))
+  check('主题读不到时不动按钮样式', solidStyle({ known: false }) === undefined)
+  check('theme 为 null 时不动按钮样式', solidStyle(null) === undefined)
+
+  // 样式表里不能再把「墨色」当实心按钮的底色。
+  check('实心按钮底色不再借用 --bt-ink', !/klp-solid\{[^}]*--bt-ink/.test(source))
+
+  // ---- 状态文字：绿/橙/红在浅色卡、深色卡上都必须看得清 ----
+  // 原色直接当文字用时，浅色模式下绿只有 2.28:1、橙 2.15:1，等于看不清。
+  for (const [label, mode, card] of [['浅色', 'light', '#ffffff'], ['深色', 'dark', '#0b0b0b']]) {
+    const style = solidStyle({ ...theme, mode })
+    for (const [name, key] of [['绿', '--klp-ok-text'], ['橙', '--klp-warn-text'], ['红', '--klp-bad-text']]) {
+      const value = style?.[key]
+      check(`${label}下算出了状态${name}色`, typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value), JSON.stringify(value))
+      const ratio = contrast(value, card)
+      check(`${label}下状态${name}色对比度 ≥ 4.5:1`, ratio !== null && ratio >= 4.5,
+        `${value} 在 ${card} 上只有 ${ratio === null ? '算不出' : ratio.toFixed(2)}:1`)
+    }
+  }
+  // 主题完全读不到时（没 accent），状态色也得照样调 —— 否则 fallback 一直是原色。
+  {
+    const noAccent = {
+      known: true, mode: 'light',
+      light: { bg: '#ffffff', card: '#ffffff', text: '#0d0d0d' },
+      dark: { bg: '#000000', card: '#0b0b0b', text: '#f2f2f2' },
+    }
+    const style = solidStyle(noAccent)
+    check('没给 accent 时状态色仍然算出来', typeof style?.['--klp-ok-text'] === 'string')
+    check('没给 accent 时不硬塞按钮底色', style?.['--klp-solid-fill'] === undefined)
+  }
+
+  // ---- 报错中文化：英文网络错误翻成中文，后端中文原样保留 ----
+  {
+    const friendlySrc = grab('friendlyError')
+    check('client.js 里有 friendlyError', friendlySrc !== null)
+    const friendly = new Function(`${friendlySrc}; return friendlyError`)()
+    const cases2 = [
+      ['Failed to fetch', undefined, '连不上号池服务'],
+      ['NetworkError when attempting to fetch resource.', undefined, '连不上号池服务'],
+      ['The operation was aborted.', undefined, '请求超时'],
+      ['HTTP 403', 403, '无权访问'],
+      ['HTTP 500', 500, '号池服务内部出错'],
+      ['没有这个号池', undefined, '没有这个号池'],
+    ]
+    for (const [message, status, want] of cases2) {
+      const got = friendly(new Error(message), status)
+      check(`报错「${message}」翻成中文`, got.includes(want), `got ${JSON.stringify(got)}`)
+      check(`报错「${message}」里没有裸英文`, !/failed to fetch|networkerror|aborted/i.test(got), `got ${JSON.stringify(got)}`)
+    }
+  }
+
+  // ---- 键盘可达：行和卡片都能聚焦，且支持 Alt+↑/↓ ----
+  check('成员行可聚焦', /tabIndex: 0/.test(source))
+  check('成员行支持 Alt 加方向键换位', /event\.altKey !== true/.test(source))
+  check('换位走有边界检查', /target < 0 \|\| target >=/.test(source))
+  check('行聚焦有可见样式', /tr:focus-visible\{outline/.test(source))
+  check('卡片聚焦有可见样式', /\.klp-card:focus-visible\{outline/.test(source))
+
+  // ---- 刷新不打断输入：草稿只在后台值真的变了才回填 ----
+  check('client.js 里有 useDraft', /function useDraft\(/.test(source))
+  check('输入框不再无条件跟随后台值', !/React\.useEffect\(\(\) => \{ setDraft\(props\.value\) \}, \[props\.value\]\)/.test(source))
+
+  // ---- 空池引导 ----
+  check('空池有下一步按钮', /新建第一个号池/.test(source))
+  check('没有服务商时给不同说明', /先在 DS Bot 里配好至少一个模型服务商/.test(source))
+}
 globalThis.setInterval = realSetInterval
 delete globalThis.window
 

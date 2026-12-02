@@ -397,12 +397,67 @@ const HOST_VARS = ['--page','--card','--layer','--ink','--ink2','--ink3','--ink-
   '--tag','--tag-ink']
 
 function onInk(hex) {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '')
-  if (!m) return '#ffffff'
-  const n = parseInt(m[1], 16)
-  const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
-  const L = 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
-  return L > 0.42 ? '#141414' : '#ffffff'
+  const lum = value => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+    if (!m) return null
+    const n = parseInt(m[1], 16)
+    const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+    return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+  }
+  const bg = lum(hex)
+  if (bg === null) return '#ffffff'
+  // 拿实际会用的两个字色各算一次对比度，取高的；用纯黑会让边界色结论翻。
+  const ratio = ink => {
+    const l = lum(ink)
+    return (Math.max(bg, l) + 0.05) / (Math.min(bg, l) + 0.05)
+  }
+  return ratio('#ffffff') >= ratio('#141414') ? '#ffffff' : '#141414'
+}
+
+// 把颜色往目标色混一点，用来调亮/调暗状态色。
+function shift(hex, toward, weight) {
+  const parse = value => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+    return m === null ? null : [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)]
+  }
+  const a = parse(hex)
+  const b = parse(toward)
+  if (a === null || b === null) return hex
+  const c = a.map((v, i) => Math.round(v * weight + b[i] * (1 - weight)))
+  return '#' + c.map(v => v.toString(16).padStart(2, '0')).join('')
+}
+
+// 让状态色在给定底色上够看得清：不够就往对比色靠，最多挪 60%。
+// 绿在白卡上只有 2.28:1、橙 2.15:1，直接用等于看不清。
+function readable(hex, bg) {
+  const parse = value => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+    return m === null ? null : parseInt(m[1], 16)
+  }
+  const bgN = parse(bg)
+  const hexN = parse(hex)
+  if (bgN === null || hexN === null) return hex
+  const lumOf = n => {
+    const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+    return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+  }
+  const against = (a, b) => {
+    const la = lumOf(a)
+    const lb = lumOf(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+  const toward = lumOf(bgN) > 0.5 ? '#0d0d0d' : '#f2f2f2'
+  let best = hex
+  let bestRatio = against(hexN, bgN)
+  for (const weight of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]) {
+    const candidate = shift(hex, toward, weight)
+    const n = parse(candidate)
+    if (n === null) break
+    const ratio = against(n, bgN)
+    if (ratio > bestRatio) { best = candidate; bestRatio = ratio }
+    if (ratio >= 4.5) return candidate
+  }
+  return best
 }
 
 function applyHostTheme(theme) {
@@ -442,6 +497,12 @@ function applyHostTheme(theme) {
   set('--tag', `color-mix(in srgb, ${text} 8%, transparent)`)
   set('--tag-ink', `color-mix(in srgb, ${text} 65%, transparent)`)
   set('--on', onInk(accent))
+  // 状态色按当前卡片底色调一遍，不然浅色下绿/橙根本看不清。
+  const cardBg = typeof card === 'string' ? card : (isDark ? '#0b0b0b' : '#ffffff')
+  set('--ok', readable('#22c55e', cardBg))
+  set('--warn', readable('#f59e0b', cardBg))
+  set('--warn-ink', readable('#f59e0b', cardBg))
+  set('--bad', readable(isDark ? '#f25a5a' : '#ec1313', cardBg))
 }
 
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {

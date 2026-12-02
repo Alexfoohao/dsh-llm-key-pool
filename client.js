@@ -36,8 +36,19 @@ window.__ModuleLoader__.load({
   --klp-ok:var(--dsw-alias-state-success-primary,var(--bt-green,#22c55e));
   --klp-warn:var(--dsw-alias-state-warn-primary,var(--bt-warn,#f59e0b));
   --klp-bad:var(--dsw-alias-state-error-primary,var(--bt-danger,#ec1313));
+  /* 这三组是「状态文字」专用的色，按当前底色深浅自动调亮/调暗保证看得清。
+     原色当文字用时，浅色模式下绿只有 2.28:1、橙 2.15:1，等于看不清。 */
+  --klp-ok-text:var(--klp-ok);
+  --klp-warn-text:var(--klp-warn);
+  --klp-bad-text:var(--klp-bad);
   --klp-tag:var(--bt-tag-bg,rgba(127,127,127,.10));
   --klp-tag-ink:var(--bt-tag-ink,var(--klp-ink2));
+  /* 实心按钮自己算：底色取主题强调色，文字取该底色上的高对比色。
+     以前底色借用"墨色"token，深色模式下那是浅色，配白字就成了白底白字。 */
+  --klp-solid-fill:var(--klp-accent);
+  --klp-solid-fill-hover:color-mix(in srgb,var(--klp-accent) 84%,var(--klp-ink));
+  --klp-solid-ink:#fff;
+  --klp-bad-ink:#fff;
   --klp-font:var(--bt-font,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));
   --klp-mono:var(--bt-mono,var(--dsh-font-family-code-default,ui-monospace,Menlo,Consolas,"PingFang SC",monospace));
   --klp-r1:var(--dsw-radius-xs,4px);
@@ -57,9 +68,9 @@ window.__ModuleLoader__.load({
 .klp-grow{flex:1;min-width:0}
 .klp-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;background:var(--klp-tag);color:var(--klp-tag-ink);font-size:12px;line-height:18px;white-space:nowrap;max-width:100%}
 .klp-chip.klp-code{font-family:var(--klp-mono);font-size:11.5px;letter-spacing:0}
-.klp-chip.klp-ok{color:var(--klp-ok)}
-.klp-chip.klp-warn{color:var(--klp-warn)}
-.klp-chip.klp-bad{color:var(--klp-bad)}
+.klp-chip.klp-ok{color:var(--klp-ok-text)}
+.klp-chip.klp-warn{color:var(--klp-warn-text)}
+.klp-chip.klp-bad{color:var(--klp-bad-text)}
 .klp-dot{flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
 .klp-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 10px;border:1px solid var(--klp-line);border-radius:999px;background:transparent;color:var(--klp-ink2);font-family:inherit;font-size:12px;line-height:1;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease,opacity .12s ease}
 .klp-btn:hover:not(:disabled){background:var(--klp-hover);color:var(--klp-ink)}
@@ -67,13 +78,13 @@ window.__ModuleLoader__.load({
 .klp-btn:focus-visible{outline:2px solid var(--klp-accent);outline-offset:1px}
 .klp-btn:disabled{opacity:.4;cursor:not-allowed}
 .klp-btn.klp-icon{width:26px;padding:0}
-.klp-btn.klp-solid{background:var(--dsw-alias-button-primary-fill,var(--bt-ink,#141414));color:var(--klp-on);border-color:transparent;font-weight:500}
-.klp-btn.klp-solid:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover,var(--bt-ink-2,#43454a));color:var(--klp-on)}
+.klp-btn.klp-solid{background:var(--klp-solid-fill);color:var(--klp-solid-ink);border-color:transparent;font-weight:500}
+.klp-btn.klp-solid:hover:not(:disabled){background:var(--klp-solid-fill-hover);color:var(--klp-solid-ink)}
 .klp-btn.klp-danger:hover:not(:disabled){color:var(--klp-bad);border-color:var(--klp-bad);background:transparent}
-.klp-btn.klp-solid.klp-danger{background:var(--klp-bad);color:var(--klp-on);border-color:transparent}
-.klp-btn.klp-solid.klp-danger:hover:not(:disabled){background:var(--klp-bad);color:var(--klp-on);opacity:.88}
+.klp-btn.klp-solid.klp-danger{background:var(--klp-bad);color:var(--klp-bad-ink);border-color:transparent}
+.klp-btn.klp-solid.klp-danger:hover:not(:disabled){background:var(--klp-bad);color:var(--klp-bad-ink);opacity:.88}
 .klp-note{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-ink3)}
-.klp-err{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-bad)}
+.klp-err{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-bad-text)}
 .klp-card{border:.5px solid var(--klp-stroke);border-radius:var(--klp-r4);background:var(--klp-card);box-shadow:var(--klp-shadow);overflow:hidden}
 .klp-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 14px;min-width:0}
 .klp-card-head.klp-has-body{border-bottom:.5px solid var(--klp-line-weak)}
@@ -114,7 +125,10 @@ window.__ModuleLoader__.load({
 .klp-table tbody tr.klp-dragging{opacity:.4}
 .klp-table tbody tr.klp-drop-before .klp-td{box-shadow:inset 0 2px 0 var(--klp-accent)}
 .klp-table tbody tr.klp-drop-after .klp-td{box-shadow:inset 0 -2px 0 var(--klp-accent)}
+/* 整行可用键盘聚焦（Alt+↑/↓ 换位），聚焦时给一圈可见的框，否则看不见自己在哪。 */
+.klp-table tbody tr:focus-visible{outline:2px solid var(--klp-accent);outline-offset:-2px}
 .klp-card{cursor:grab}
+.klp-card:focus-visible{outline:2px solid var(--klp-accent);outline-offset:2px}
 .klp-card.klp-dragging{opacity:.5}
 .klp-card.klp-drop-before{box-shadow:inset 0 3px 0 var(--klp-accent)}
 .klp-card.klp-drop-after{box-shadow:inset 0 -3px 0 var(--klp-accent)}
@@ -124,9 +138,9 @@ window.__ModuleLoader__.load({
 .klp-clip{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;overflow-wrap:anywhere}
 .klp-clip-1{-webkit-line-clamp:1}
 .klp-status{font-size:12.5px;line-height:18px}
-.klp-tone-ok{color:var(--klp-ok)}
-.klp-tone-warn{color:var(--klp-warn)}
-.klp-tone-bad{color:var(--klp-bad)}
+.klp-tone-ok{color:var(--klp-ok-text)}
+.klp-tone-warn{color:var(--klp-warn-text)}
+.klp-tone-bad{color:var(--klp-bad-text)}
 .klp-tone-dim{color:var(--klp-ink3)}
 .klp-tone-accent{color:var(--klp-accent)}
 .klp-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
@@ -188,6 +202,97 @@ window.__ModuleLoader__.load({
       return h('button', props, label)
     }
 
+    // 算一个底色上该用黑字还是白字：拿实际要用的两个字色各算一次对比度，取高的。
+    // 注意不能用纯黑算——真正会用的是 #141414，和纯黑差一点，边界色上结论会翻。
+    function onInk(hex) {
+      const lum = value => {
+        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+        if (!m) return null
+        const n = parseInt(m[1], 16)
+        const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+        return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+      }
+      const bg = lum(hex)
+      if (bg === null) return '#ffffff'
+      const ratio = ink => {
+        const l = lum(ink)
+        return (Math.max(bg, l) + 0.05) / (Math.min(bg, l) + 0.05)
+      }
+      return ratio('#ffffff') >= ratio('#141414') ? '#ffffff' : '#141414'
+    }
+
+    // 把颜色往目标色混一点，用来调亮/调暗状态色。
+    function shift(hex, toward, weight) {
+      const parse = value => {
+        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+        return m === null ? null : [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)]
+      }
+      const a = parse(hex)
+      const b = parse(toward)
+      if (a === null || b === null) return hex
+      const c = a.map((v, i) => Math.round(v * weight + b[i] * (1 - weight)))
+      return `#${c.map(v => v.toString(16).padStart(2, '0')).join('')}`
+    }
+
+    // 让一个状态色在当前底色上够看得清：不够就一格一格往对比色靠，最多挪 60%。
+    // 绿和白卡只有 2.28:1、橙 2.15:1，直接用等于看不清；深色下原色本来就够，不动。
+    function readable(hex, dark) {
+      const parse = value => {
+        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
+        return m === null ? null : parseInt(m[1], 16)
+      }
+      const bgN = parse(dark ? '#0b0b0b' : '#ffffff')
+      const hexN = parse(hex)
+      if (bgN === null || hexN === null) return hex
+      const lumOf = n => {
+        const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
+        return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
+      }
+      const against = (a, b) => {
+        const la = lumOf(a)
+        const lb = lumOf(b)
+        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+      }
+      const toward = dark ? '#f2f2f2' : '#0d0d0d'
+      let best = hex
+      let bestRatio = against(hexN, bgN)
+      for (const weight of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]) {
+        const candidate = shift(hex, toward, weight)
+        const n = parse(candidate)
+        if (n === null) break
+        const ratio = against(n, bgN)
+        if (ratio > bestRatio) { best = candidate; bestRatio = ratio }
+        if (ratio >= 4.5) return candidate
+      }
+      return best
+    }
+
+    // 从 /api/state 的 theme 里取当前生效的强调色，给实心按钮和状态文字算一套颜色。
+    function solidStyle(theme, schemeTick) {
+      const t = theme
+      // schemeTick 变一次就重算一次：系统深浅色切换要立刻反映到颜色上。
+      void schemeTick
+      if (!t || t.known !== true || !t.light || !t.dark) return undefined
+      const isDark = t.mode === 'dark' ||
+        (t.mode !== 'light' && typeof window !== 'undefined' &&
+          window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      const palette = isDark ? t.dark : t.light
+      const out = {
+        // 状态文字不管主题给不给 accent 都要调，所以先把这一组铺上。
+        '--klp-ok-text': readable('#22c55e', isDark),
+        '--klp-warn-text': readable('#f59e0b', isDark),
+        '--klp-bad-text': readable(isDark ? '#f25a5a' : '#ec1313', isDark),
+        '--klp-bad-ink': onInk('#ec1313'),
+      }
+      const accent = palette && palette.accent
+      if (typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent)) {
+        out['--klp-solid-fill'] = accent
+        out['--klp-solid-fill-hover'] = `color-mix(in srgb, ${accent} 84%, ${isDark ? '#ffffff' : '#000000'})`
+        out['--klp-solid-ink'] = onInk(accent)
+      }
+      return out
+    }
+
     function sel(value, options, onChange, width, label) {
       return h('select', {
         className: 'klp-select',
@@ -198,14 +303,52 @@ window.__ModuleLoader__.load({
       }, options.map(item => h('option', { key: item.value, value: item.value }, item.label)))
     }
 
+    // 把网络层的英文错误翻成中文；后端自己返回的中文 error 原样保留，不二次包装。
+    function friendlyError(error, status) {
+      const raw = error && error.message ? error.message : String(error)
+      const low = raw.toLowerCase()
+      if (low.includes('failed to fetch') || low.includes('networkerror') ||
+          low.includes('load failed') || low.includes('network request failed')) {
+        return '连不上号池服务（127.0.0.1:4111），插件可能已停用或端口被改'
+      }
+      if (low.includes('the operation was aborted') || low.includes('aborted')) {
+        return '请求超时，号池服务没有及时响应'
+      }
+      if (typeof status === 'number') {
+        const map = {
+          400: '提交的内容有问题，服务端没接受',
+          403: '这个页面无权访问号池服务',
+          404: '号池服务里没有这个接口',
+          409: '号池状态和刚才看到的不一致，刷新后再试',
+          500: '号池服务内部出错',
+          502: '号池服务网关出错',
+          503: '号池服务暂时不可用',
+        }
+        if (map[status]) return `${map[status]}（HTTP ${status}）`
+        if (status >= 500) return `号池服务出错（HTTP ${status}）`
+        if (status >= 400) return `请求被拒绝（HTTP ${status}）`
+      }
+      // 含中文的（后端业务错误）直接用；纯英文的兜底加个中文前缀。
+      return /[一-龥]/.test(raw) ? raw : `操作失败：${raw}`
+    }
+
     async function request(path, body) {
-      const res = await fetch(`${API}${path}`, body === undefined ? {} : {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
+      let res
+      try {
+        res = await fetch(`${API}${path}`, body === undefined ? {} : {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      } catch (failure) {
+        throw new Error(friendlyError(failure))
+      }
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
-      if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      if (!data.ok) {
+        // 后端给了中文业务错误就保留；只给了 HTTP 状态码才翻译。
+        const hasChinese = typeof data.error === 'string' && /[一-龥]/.test(data.error)
+        throw new Error(hasChinese ? data.error : friendlyError(new Error(data.error || `HTTP ${res.status}`), res.status))
+      }
       return data
     }
 
@@ -523,24 +666,45 @@ window.__ModuleLoader__.load({
       return kind
     }
 
+    /**
+     * 输入框草稿：只在「后台值真的变了」时才同步回输入框。
+     * 10 秒一次自动刷新会把 state 整个换掉，如果照着新值无条件 setDraft，
+     * 正在打字的人会被打回上一个字。用 lastValue 记住上次见到的后台值，
+     * 同一个值就不再覆盖草稿；人自己改过（dirty）时更不碰。
+     */
+    function useDraft(value) {
+      const [draft, setDraft] = React.useState(value)
+      const seen = React.useRef(value)
+      const dirty = React.useRef(false)
+      React.useEffect(() => {
+        if (seen.current === value) return
+        seen.current = value
+        // 后台值变了（别处改的、或者自己刚提交成功）：这时候才回填。
+        if (dirty.current !== true) setDraft(value)
+        else dirty.current = false
+      }, [value])
+      const update = next => { dirty.current = true; setDraft(next) }
+      const reset = () => { dirty.current = false; setDraft(seen.current) }
+      return [draft, update, reset]
+    }
+
     /** 池名输入框：独立持有草稿，回车/失焦才提交。 */
     function NameInput(props) {
-      const [draft, setDraft] = React.useState(props.value)
-      React.useEffect(() => { setDraft(props.value) }, [props.value])
+      const [draft, update, reset] = useDraft(props.value)
       return h('input', {
         className: 'klp-name',
         type: 'text',
         value: draft,
         title: '点一下就能改名，回车保存、Esc 放弃',
-        onChange: event => setDraft(event.target.value),
+        onChange: event => update(event.target.value),
         onBlur: () => {
           const next = draft.trim()
-          if (next === '' || next === props.value) { setDraft(props.value); return }
+          if (next === '' || next === props.value) { reset(); return }
           props.onSave(next)
         },
         onKeyDown: (event) => {
           if (event.key === 'Enter') event.currentTarget.blur()
-          if (event.key === 'Escape') { setDraft(props.value); event.currentTarget.blur() }
+          if (event.key === 'Escape') { reset(); event.currentTarget.blur() }
         },
       })
     }
@@ -587,8 +751,7 @@ window.__ModuleLoader__.load({
 
     /** 对外模型编号：收起时只显示，展开后可改。 */
     function ModelEditor(props) {
-      const [draft, setDraft] = React.useState(props.value)
-      React.useEffect(() => { setDraft(props.value) }, [props.value])
+      const [draft, update, reset] = useDraft(props.value)
       return h('span', { className: 'klp-row' },
         h('span', { className: 'klp-note' }, '对外模型：'),
         h('input', {
@@ -596,8 +759,11 @@ window.__ModuleLoader__.load({
           'aria-label': '对外模型编号',
           title: '池对外只暴露这一个模型编号；改了它，原来指向旧号的会话要重新选一次',
           value: draft,
-          onChange: event => setDraft(event.target.value),
-          onKeyDown: (event) => { if (event.key === 'Enter') props.onSave(draft.trim()) },
+          onChange: event => update(event.target.value),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') props.onSave(draft.trim())
+            if (event.key === 'Escape') { reset(); event.currentTarget.blur() }
+          },
         }),
         btn('保存', () => props.onSave(draft.trim()), { disabled: draft.trim() === props.value || draft.trim() === '' }),
       )
@@ -710,11 +876,24 @@ window.__ModuleLoader__.load({
         dragging === 'card' ? 'klp-dragging' : '',
         cardMark === null ? '' : `klp-drop-${cardMark}`,
       ].filter(name => name !== '').join(' ')
+      // 键盘换位：Alt+↑/↓ 挪整张卡，和拖动落到同一个接口。
+      const cardKeys = {
+        tabIndex: 0,
+        'aria-label': `${pool.displayName || pool.route}，第 ${props.index + 1} 个号池，Alt 加上下箭头可调整顺序`,
+        onKeyDown: (event) => {
+          if (event.altKey !== true || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return
+          const dir = event.key === 'ArrowUp' ? -1 : 1
+          const target = props.index + dir
+          if (target < 0 || target >= (props.total || 0)) return
+          event.preventDefault()
+          props.run(() => request('/api/pool/move', { route: pool.route, dir }))
+        },
+      }
 
       if (!open) {
         // 收起时把失效成员直接写出来，否则用户永远不知道池子里还挂着已删除的服务商。
         const foldedBand = summaryBand(pool)
-        return h('div', Object.assign({ className: cardClass }, cardDrag), head,
+        return h('div', Object.assign({ className: cardClass }, cardDrag, cardKeys), head,
           foldedBand,
           dead > 0
             ? h('div', { className: 'klp-foot', style: { borderTop: 0, paddingTop: 0 } },
@@ -763,7 +942,7 @@ window.__ModuleLoader__.load({
             `${member.label} 的思考档位`,
           )
 
-        // 拖这一行 = 拖这个成员；只在同一个池内部换位。
+        // 拖这一行 = 拖这个成员；只在同一个池内部换位。键盘用户用 Alt+↑/↓ 走同一个接口。
         const rowDrag = dragProps({
           kind: `member:${pool.route}`,
           key: member.label,
@@ -778,12 +957,25 @@ window.__ModuleLoader__.load({
             }))
           },
         })
+        // 键盘换位：Alt+↑/↓ 把这一行整体挪一位，和拖动落到同一个接口。
+        const rowKeys = {
+          tabIndex: 0,
+          'aria-label': `${member.label}，第 ${index + 1} 位，Alt 加上下箭头可调整顺序`,
+          onKeyDown: (event) => {
+            if (event.altKey !== true || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return
+            const dir = event.key === 'ArrowUp' ? -1 : 1
+            const target = index + dir
+            if (target < 0 || target >= pool.members.length) return
+            event.preventDefault()
+            props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir }))
+          },
+        }
         const rowClass = [
           dragging === member.label ? 'klp-dragging' : '',
           rowMark.key === member.label && rowMark.side !== null ? `klp-drop-${rowMark.side}` : '',
         ].filter(name => name !== '').join(' ')
 
-        return h('tr', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag),
+        return h('tr', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag, rowKeys),
           h('td', { className: 'klp-td klp-mono klp-rank' }, String(index + 1)),
           // 成员、容量、服务商、模型合成一格：都是「这个号是谁」，分三列会把每列
           // 挤到只剩几个字宽。合成一格后给足宽度，长名字两行截断、悬停看全文。
@@ -851,7 +1043,7 @@ window.__ModuleLoader__.load({
         h('tbody', {}, rows),
       )
 
-      return h('div', Object.assign({ className: cardClass }, cardDrag),
+      return h('div', Object.assign({ className: cardClass }, cardDrag, cardKeys),
         head,
         summaryBand(pool),
         h('div', { className: 'klp-scroll' }, table),
@@ -881,11 +1073,29 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null)
       const [candidates, setCandidates] = React.useState([])
       const [error, setError] = React.useState(null)
+      // 系统深浅色切换时界面要立刻跟着变，不能等下次刷新。
+      // 用一个自增值当开关，主题还是 mode:system 时读它。
+      const [schemeTick, bumpScheme] = React.useState(0)
+
+      React.useEffect(() => {
+        if (typeof window === 'undefined' || !window.matchMedia) return undefined
+        const media = window.matchMedia('(prefers-color-scheme: dark)')
+        if (typeof media.addEventListener !== 'function') return undefined
+        const onChange = () => { bumpScheme(n => n + 1) }
+        media.addEventListener('change', onChange)
+        return () => { media.removeEventListener('change', onChange) }
+      }, [])
       // 自绘对话框，替掉原生 confirm/prompt：原生弹窗在 DS Bot 的窗口里会跑到
       // 渲染层之外，样式、深色模式和键盘行为都不受宿主控制。
       const [dialog, setDialog] = React.useState(null)
+      // 打开对话框的那个元素，关掉后焦点还给它。
+      const opener = React.useRef(null)
 
       const ask = React.useCallback((spec) => new Promise((resolve) => {
+        // 记住是谁打开的：关掉之后焦点要还给它，键盘用户才不丢位置。
+        if (typeof document !== 'undefined') {
+          opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+        }
         setDialog({ spec, resolve, value: spec.value })
       }), [])
 
@@ -907,6 +1117,18 @@ window.__ModuleLoader__.load({
         document.addEventListener('keydown', onKey)
         return () => { document.removeEventListener('keydown', onKey) }
       })
+
+      // 弹窗关掉之后把焦点还给打开它的那个按钮。
+      React.useEffect(() => {
+        if (dialog !== null) return
+        const target = opener.current
+        if (target === null || target === undefined) return
+        opener.current = null
+        if (typeof target.focus !== 'function') return
+        // 等这一帧画完再还，否则元素可能已经被 React 换掉。
+        const timer = setTimeout(() => { try { target.focus() } catch {} }, 0)
+        return () => clearTimeout(timer)
+      }, [dialog])
 
       const refresh = React.useCallback(async () => {
         try {
@@ -1058,15 +1280,18 @@ window.__ModuleLoader__.load({
           state === null ? '读取中…' : `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`),
       )
 
+      // schemeTick 只用来让系统深浅色切换时重算一遍样式。
+      const themeStyle = solidStyle(state === null ? null : state.theme, schemeTick)
+
       if (error !== null) {
-        return h('div', { className: 'klp' }, style, head, band,
+        return h('div', { className: 'klp', style: themeStyle }, style, head, band,
           h('p', { className: 'klp-err' }, `连不上号池服务（127.0.0.1:4111）：${error}`),
           h('p', { className: 'klp-note' }, 'DSH 里那条 llm-key-pool 插件如果被禁用，或者端口被改过，这里就读不到。'),
           dialogNode,
         )
       }
 
-      return h('div', { className: 'klp' },
+      return h('div', { className: 'klp', style: themeStyle },
         style,
         head,
         band,
@@ -1074,7 +1299,16 @@ window.__ModuleLoader__.load({
           '每个号池在模型选择器里是一条独立线路：成员、顺序、冷却各记各的。点「复制」得到一个新池，再改名即可。'),
         pools.length === 0 && state !== null
           ? h('div', { className: 'klp-card' },
-            h('div', { className: 'klp-empty' }, '还没有号池。点上排「新建号池」，进去后再挑服务商和模型往里加成员。'))
+            h('div', { className: 'klp-empty' },
+              h('p', { style: { margin: '0 0 4px', color: 'var(--klp-ink)', fontSize: 14, fontWeight: 600 } }, '还没有号池'),
+              h('p', { style: { margin: '0 0 10px' } },
+                candidates.length === 0
+                  ? '先在 DS Bot 里配好至少一个模型服务商（设置 → 模型），号池才能往里加成员。'
+                  : '一个号池就是一条独立线路，里面可以放好几个服务商，一个额度用尽自动换下一个。'),
+              candidates.length === 0
+                ? null
+                : btn('新建第一个号池', createPool, { solid: true }),
+            ))
           : null,
         shells.map((shell) => {
           const body = shell.pools.map(pool => h(PoolCard, {
