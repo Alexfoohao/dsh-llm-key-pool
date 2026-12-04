@@ -31,6 +31,15 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  DEFAULT_ALLOW_HOSTS,
+  DEFAULT_INDEX_URL,
+  checkUpdate,
+  downloadVerified,
+  installBundle,
+  readVersionAt,
+} from './updater.js'
 
 export const name = 'llm-key-pool'
 export const inject = ['llm']
@@ -660,8 +669,24 @@ export function resolveConfig(config = {}) {
     reseed: config.reseed === true,
     panelPort: Math.trunc(asPositiveNumber(config.panelPort, DEFAULT_PANEL_PORT)),
     panelEnabled: config.panelEnabled !== false,
+    /**
+     * 自动检查新版：默认开。启动 90 秒后查一次，之后每 6 小时一次。
+     * 只查不装 —— 装不装由用户在界面上点，插件不会自己换掉正在跑的代码。
+     */
+    autoUpdateCheck: config.autoUpdateCheck !== false,
+    updateIndexUrl: asString(config.updateIndexUrl, DEFAULT_INDEX_URL),
+    updateAllowHosts: Array.isArray(config.updateAllowHosts) && config.updateAllowHosts.length > 0
+      ? config.updateAllowHosts.filter(item => typeof item === 'string' && item.length > 0)
+      : DEFAULT_ALLOW_HOSTS,
+    updateCheckIntervalMs: Math.max(60_000, Math.trunc(asPositiveNumber(config.updateCheckIntervalMs, UPDATE_CHECK_INTERVAL_MS))),
   }
 }
+
+/** 自动查新版的间隔：6 小时。发版不会一天十几次，查太勤只是白耗流量。 */
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+/** 启动后多久做第一次自动检查：等宿主把界面画完再查，别抢启动带宽。 */
+const UPDATE_FIRST_CHECK_DELAY_MS = 90 * 1000
 
 /** 内置主题表：与 DS Bot 自己的 THEMES 一一对应。
  *  独立面板没有宿主页面，读不到 --bt-*，所以把宿主选中的那套颜色抄过来自己上色，
@@ -2596,6 +2621,185 @@ export function apply(ctx, rawConfig = {}) {
     },
   }
 
+  // ---- 自更新：查新版 / 下载校验 / 换文件 / 回滚 ----
+
+  /**
+   * 插件自己所在的目录。装上之后就是 C:\Users\Administrator\.dsh\plugins\llm-key-pool
+   * 这一类路径 —— 换文件换的是"下次启动会加载的那份"，不是内存里的这份。
+   */
+  const pluginDir = dirname(fileURLToPath(import.meta.url))
+
+  /** 运行中进程的版本（内存里的这份，不是磁盘上的）。 */
+  const runningVersion = (() => {
+    try {
+      return JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version
+    } catch {
+      return undefined
+    }
+  })()
+
+  const packageName = (() => {
+    try {
+      return JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).name
+    } catch {
+      return 'dsh-llm-key-pool'
+    }
+  })()
+
+  /**
+   * 更新状态。只活在内存里：这是"这一次进程看到过什么"，不该落盘 ——
+   * 落盘之后重启会读到上一次的旧结论，反而骗人。
+   */
+  const updateState = {
+    /** 最近一次检查的结论（checkUpdate 的返回值）。 */
+    lastCheck: undefined,
+    /** 正在下载/安装时为 true，避免连点两下同时换目录。 */
+    busy: false,
+    /** 最近一次安装的结果或错误。 */
+    lastResult: undefined,
+    /** 磁盘上的版本（每次读，不缓存 —— 装完要立刻反映出来）。 */
+    installedVersion: undefined,
+    /** 自动检查的定时器。 */
+    timer: undefined,
+  }
+
+  function diskVersion() {
+    return readVersionAt(pluginDir) ?? runningVersion
+  }
+
+  function updateSnapshot() {
+    const running = runningVersion
+    const installed = diskVersion()
+    return {
+      enabled: config.autoUpdateCheck,
+      indexUrl: config.updateIndexUrl,
+      allowHosts: [...config.updateAllowHosts],
+      runningVersion: running,
+      installedVersion: installed,
+      /**
+       * 磁盘上已经是新版、但进程还在跑旧代码 —— 这时候界面上要明说
+       * 「重启 DS Bot 才生效」，不能让用户以为已经用上了。
+       */
+      pendingRestart: installed !== undefined && running !== undefined && installed !== running,
+      busy: updateState.busy,
+      lastCheck: updateState.lastCheck,
+      lastResult: updateState.lastResult,
+    }
+  }
+
+  /** 查一次。不改任何东西，纯粹拿结论。 */
+  async function runUpdateCheck() {
+    const result = await checkUpdate({
+      packageName,
+      currentVersion: diskVersion() ?? runningVersion ?? '0.0.0',
+      indexUrl: config.updateIndexUrl,
+      allowHosts: config.updateAllowHosts,
+    })
+    updateState.lastCheck = result
+    updateState.installedVersion = diskVersion()
+    return result
+  }
+
+  /**
+   * 装新版：下载 → 校验 SHA256 → 解包 → 备份 → 换目录。
+   *
+   * 只换磁盘上的文件，不动正在跑的代码。换完 pendingRestart 会变成 true，
+   * 界面提示用户重启 DS Bot。重启是停机动作，插件不自己做。
+   */
+  async function runUpdateInstall(requestedVersion) {
+    if (updateState.busy) throw new Error('已经有一次更新在进行中，等它结束')
+    updateState.busy = true
+    updateState.lastResult = undefined
+    try {
+      const check = updateState.lastCheck ?? await runUpdateCheck()
+      if (check.ok !== true) throw new Error(check.error ?? '查不到更新源')
+      const target = typeof requestedVersion === 'string' && requestedVersion.length > 0
+        ? requestedVersion
+        : check.latestVersion
+      if (target === undefined) throw new Error('不知道要装哪个版本')
+      if (compareUpdateVersions(target, diskVersion() ?? runningVersion) <= 0) {
+        throw new Error(`磁盘上已经是 ${diskVersion()}，不往回装 ${target}`)
+      }
+      const downloaded = await downloadVerified(
+        // 边车 .sha256 要跟着同一个地址走，所以主/备两个都试。
+        [check.tarballUrl, check.tarballUrlFallback],
+        { allowHosts: config.updateAllowHosts },
+      )
+      const installed = await installBundle({
+        targetDir: pluginDir,
+        buffer: downloaded.buffer,
+        expectName: packageName,
+        expectVersion: target,
+      })
+      updateState.installedVersion = installed.installedVersion
+      updateState.lastCheck = { ...check, currentVersion: installed.installedVersion, newer: false }
+      updateState.lastResult = {
+        ok: true,
+        version: installed.installedVersion,
+        from: check.currentVersion,
+        sha256: downloaded.sha256,
+        source: downloaded.url,
+        backupPath: installed.backupPath,
+        removed: installed.removed,
+        /** 换完必须重启宿主才生效。 */
+        restartRequired: true,
+      }
+      plugin.log('info', `号池插件已更新到 ${installed.installedVersion}（重启 DS Bot 后生效）`)
+      return updateState.lastResult
+    } catch (error) {
+      updateState.lastResult = { ok: false, error: String(error?.message ?? error) }
+      throw error
+    } finally {
+      updateState.busy = false
+    }
+  }
+
+  /** 本地比较版本用的小包装：和更新器同一套规则。 */
+  function compareUpdateVersions(left, right) {
+    const parse = value => String(value ?? '').trim().replace(/^v/i, '').split(/[.+-]/).map(part => Number.parseInt(part, 10))
+    const a = parse(left)
+    const b = parse(right)
+    for (let index = 0; index < 3; index += 1) {
+      const x = Number.isFinite(a[index]) ? a[index] : 0
+      const y = Number.isFinite(b[index]) ? b[index] : 0
+      if (x !== y) return x < y ? -1 : 1
+    }
+    return 0
+  }
+
+  /** 排上自动检查：启动 90 秒后第一次，之后每 updateCheckIntervalMs 一次。 */
+  function scheduleUpdateCheck() {
+    if (!config.autoUpdateCheck) return
+    const tick = async () => {
+      try {
+        const result = await runUpdateCheck()
+        if (result.ok && result.newer) {
+          plugin.log('info', `号池插件有新版本 ${result.latestVersion}（当前 ${result.currentVersion}）`)
+        }
+      } catch (error) {
+        // 自动检查失败不打扰任何人：可能只是没网。用户手动点「检查」才需要看到错。
+        plugin.log('info', `自动检查更新没成功：${String(error?.message ?? error)}`)
+      }
+    }
+    const kickoff = setTimeout(() => { void tick() }, UPDATE_FIRST_CHECK_DELAY_MS)
+    const repeating = setInterval(() => { void tick() }, config.updateCheckIntervalMs)
+    if (typeof kickoff?.unref === 'function') kickoff.unref()
+    if (typeof repeating?.unref === 'function') repeating.unref()
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(function* disposeUpdateCheck() {
+        yield () => {
+          clearTimeout(kickoff)
+          clearInterval(repeating)
+        }
+      })
+    } else {
+      // 没有 effect 通道时至少别把定时器挂着跑 —— 进程退出时清掉。
+      process.once('exit', () => { clearTimeout(kickoff); clearInterval(repeating) })
+    }
+  }
+
+  scheduleUpdateCheck()
+
   // ---- 本地管理页：复制 / 改名 / 排序 / 增删成员 ----
 
   if (config.panelEnabled) {
@@ -2786,6 +2990,12 @@ export function apply(ctx, rawConfig = {}) {
       return
     }
 
+    if (req.method === 'GET' && path === '/api/update') {
+      // 更新状态：磁盘版本、内存版本、上次检查结论、是否在忙。
+      sendJson(res, 200, { ok: true, update: updateSnapshot() })
+      return
+    }
+
     if (req.method === 'GET' && path === '/api/selfcheck') {
       // 把 dsh **直接调到适配器上**的那几个方法各跑一遍。平台里这些调用没有可选链，
       // 少了任何一个方法就是 TypeError —— 用户看到的是"切换模型时无法压缩对话"。
@@ -2934,6 +3144,23 @@ export function apply(ctx, rawConfig = {}) {
           const route = typeof body.route === 'string' && body.route.length > 0 ? body.route : undefined
           const cleared = plugin.reset(route, body.labels)
           sendJson(res, 200, { ok: true, result: { cleared } })
+          return
+        }
+        case '/api/update/check': {
+          const result = await runUpdateCheck()
+          sendJson(res, 200, { ok: true, result, update: updateSnapshot() })
+          return
+        }
+        case '/api/update/apply': {
+          const result = await runUpdateInstall(body.version)
+          sendJson(res, 200, { ok: true, result, update: updateSnapshot() })
+          return
+        }
+        case '/api/update/settings': {
+          // 只改内存里的开关，不写回宿主配置 —— 这类的持久化交给 patch 文件，
+          // 插件不擅自改用户的 profile 配置。
+          if (typeof body.autoUpdateCheck === 'boolean') config.autoUpdateCheck = body.autoUpdateCheck
+          sendJson(res, 200, { ok: true, update: updateSnapshot() })
           return
         }
         default:

@@ -1,0 +1,4 @@
+# 打包产物与本地探针不进货
+.pack/
+.probe/
+node_modules/

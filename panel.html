@@ -85,6 +85,18 @@
   h1 { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: -.01em; }
   .sub { margin: 0; font-size: 13px; line-height: 20px; color: var(--ink3); }
   .band { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  /* 更新条：一行说清「在跑哪版 / 有没有新版 / 要不要重启」。配色走同一套变量。 */
+  .up {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+    padding: 9px 14px; border: .5px solid var(--stroke); border-radius: var(--r3);
+    background: var(--card); box-shadow: var(--shadow);
+  }
+  .up-ink { font-size: 12.5px; line-height: 18px; color: var(--ink2); min-width: 0; overflow-wrap: anywhere; }
+  .up-ink b { font-weight: 600; color: var(--ink); }
+  .up-ver { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0; }
+  .up-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  /* flex/inline-flex 会盖掉 hidden 的 display:none，得显式补回来。 */
+  .up[hidden], .up-acts button[hidden] { display: none; }
   .grow { flex: 1; min-width: 0; }
   .chip {
     display: inline-flex; align-items: center; gap: 5px;
@@ -296,6 +308,13 @@
     <button class="solid" id="create" type="button">＋ 新建号池</button>
     <button id="refresh" type="button">刷新</button>
   </div>
+  <div class="up" id="up" hidden>
+    <span class="up-ink" id="up-ink"></span>
+    <span class="up-acts">
+      <button id="up-check" type="button">检查更新</button>
+      <button class="solid" id="up-install" type="button" hidden>一键更新</button>
+    </span>
+  </div>
   <main id="pools"><div class="empty">读取中…</div></main>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -386,6 +405,113 @@ async function loadState() {
   applyHostTheme(data.theme)
   render()
 }
+
+// ---------- 自更新 ----------
+// 装上之后用户不该再回 GitHub 手工下包：这里直接查发布源、下载、校验、换文件。
+// 换完只是把磁盘换成新版，进程还在跑旧代码，所以必须提示重启才生效。
+let updateInfo = null
+let updateNotice = null
+let updateBusy = null
+
+function paintUpdate() {
+  const bar = $('up')
+  if (updateInfo === null) { bar.hidden = true; return }
+  bar.hidden = false
+  const running = updateInfo.runningVersion
+  const installed = updateInfo.installedVersion
+  const check = updateInfo.lastCheck
+  const newer = check && check.ok === true && check.newer === true
+  const pending = updateInfo.pendingRestart === true
+  const ink = $('up-ink')
+  ink.textContent = ''
+  ink.append(document.createTextNode('号池插件 '))
+  const ver = document.createElement('b')
+  ver.className = 'up-ver'
+  ver.textContent = installed !== undefined && installed !== running
+    ? `${installed}（正在跑 ${running}）`
+    : `${running ?? installed ?? '未知'}`
+  ink.append(ver)
+  if (pending) ink.append(document.createTextNode(' · 已装好新版，重启 DS Bot 后生效'))
+  if (updateNotice !== null) {
+    const chip = document.createElement('span')
+    chip.className = `chip${updateNotice.tone === 'bad' ? ' bad' : updateNotice.tone === 'ok' ? ' ok' : ' warn'}`
+    chip.textContent = updateNotice.text
+    ink.append(document.createTextNode(' '), chip)
+  } else if (newer) {
+    const chip = document.createElement('span')
+    chip.className = 'chip warn'
+    chip.textContent = `新版 ${check.latestVersion}`
+    ink.append(document.createTextNode(' '), chip)
+  }
+  const checkBtn = $('up-check')
+  const installBtn = $('up-install')
+  checkBtn.textContent = updateBusy === 'check' ? '检查中…' : '检查更新'
+  checkBtn.disabled = updateBusy !== null || updateInfo.busy === true
+  installBtn.hidden = !(newer || pending)
+  installBtn.textContent = updateBusy === 'install' ? '安装中…' : (pending ? '重新安装' : '一键更新')
+  installBtn.disabled = updateBusy !== null || updateInfo.busy === true
+}
+
+async function loadUpdate() {
+  try {
+    const data = await api('/api/update')
+    updateInfo = data.update ?? null
+  } catch {
+    // 读不到更新信息不该挡住号池本身，安静留空。
+    updateInfo = null
+  }
+  paintUpdate()
+}
+
+$('up-check').addEventListener('click', async () => {
+  updateBusy = 'check'
+  updateNotice = null
+  paintUpdate()
+  try {
+    const data = await api('/api/update/check', {})
+    updateInfo = data.update ?? null
+    const result = data.result ?? {}
+    if (result.ok !== true) updateNotice = { tone: 'bad', text: result.error || '检查更新失败' }
+    else if (result.newer === true) updateNotice = { tone: 'info', text: `有新版本 ${result.latestVersion}` }
+    else updateNotice = { tone: 'ok', text: '已经是最新版' }
+  } catch (error) {
+    updateNotice = { tone: 'bad', text: error.message }
+  } finally {
+    updateBusy = null
+    paintUpdate()
+  }
+})
+
+$('up-install').addEventListener('click', async () => {
+  const target = updateInfo?.lastCheck?.latestVersion
+  const answer = await ask({
+    kind: 'confirm',
+    title: '更新号池插件',
+    body: target === undefined
+      ? '下载并安装最新版？装完要重启 DS Bot 才生效。'
+      : `下载并安装 ${target}？装完要重启 DS Bot 才生效，当前号池配置和冷却记录不会丢。`,
+    confirmLabel: '开始更新',
+  })
+  if (answer === null) return
+  updateBusy = 'install'
+  updateNotice = null
+  paintUpdate()
+  try {
+    const data = await api('/api/update/apply', target === undefined ? {} : { version: target })
+    updateInfo = data.update ?? null
+    const result = data.result ?? {}
+    updateNotice = {
+      tone: 'ok',
+      text: result.version === undefined ? '更新完成，重启 DS Bot 后生效' : `已装好 ${result.version}，重启 DS Bot 后生效`,
+    }
+    toast('更新完成，重启 DS Bot 后生效')
+  } catch (error) {
+    updateNotice = { tone: 'bad', text: error.message }
+  } finally {
+    updateBusy = null
+    paintUpdate()
+  }
+})
 
 // ---------- 跟宿主同色 ----------
 // 后端把 DS Bot 当前主题（含用户自建 my-* 主题）读出来给前端；这里把它翻译成
@@ -1392,11 +1518,13 @@ $('create').addEventListener('click', async () => {
 setInterval(() => {
   if (editing) return
   loadState().catch(() => {})
+  loadUpdate()
 }, 10000)
 
 ;(async () => {
   await loadCandidates()
   await loadState()
+  await loadUpdate()
 })().catch((error) => toast(`加载失败：${error.message}`, true))
 </script>
 </body>

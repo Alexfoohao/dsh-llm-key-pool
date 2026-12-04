@@ -159,6 +159,13 @@ window.__ModuleLoader__.load({
 .klp-modal-title{margin:0;font-size:15px;line-height:22px;font-weight:600;color:var(--klp-ink)}
 .klp-modal-body{margin:0;font-size:13px;line-height:20px;color:var(--klp-ink2)}
 .klp-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+/* 更新条：一行说清"现在跑的是哪版 / 有没有新版 / 要不要重启"。
+   配色全部沿用上面那套主题变量，不另立颜色。 */
+.klp-up{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 14px;border:.5px solid var(--klp-stroke);border-radius:var(--klp-r3);background:var(--klp-card);box-shadow:var(--klp-shadow);min-width:0}
+.klp-up-ink{font-size:12.5px;line-height:18px;color:var(--klp-ink2);min-width:0;overflow-wrap:anywhere}
+.klp-up-ink b{font-weight:600;color:var(--klp-ink)}
+.klp-up-ver{font-family:var(--klp-mono);font-size:11.5px;letter-spacing:0}
+.klp-up-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
 /* 设置页里给的宽度常常只有 600～700：这时不能让横向滚动把操作列推到看不见。
    做法是让操作列那几个按钮自己在原地变窄（少一点内边距、字号小半档），
    一排五颗仍然放得下，不改结构、也不折成好几行。 */
@@ -1135,6 +1142,11 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null)
       const [candidates, setCandidates] = React.useState([])
       const [error, setError] = React.useState(null)
+      // 自更新状态：磁盘版本、内存版本、有没有新版、装完要不要重启。
+      const [update, setUpdate] = React.useState(null)
+      // 更新相关的瞬时状态：正在查 / 正在装 / 刚才那步的结果。
+      const [updateBusy, setUpdateBusy] = React.useState(null)
+      const [updateNotice, setUpdateNotice] = React.useState(null)
       // 系统深浅色切换时界面要立刻跟着变，不能等下次刷新。
       // 用一个自增值当开关，主题还是 mode:system 时读它。
       const [schemeTick, bumpScheme] = React.useState(0)
@@ -1194,12 +1206,15 @@ window.__ModuleLoader__.load({
 
       const refresh = React.useCallback(async () => {
         try {
-          const [next, list] = await Promise.all([
+          const [next, list, version] = await Promise.all([
             request('/api/state'),
             request('/api/candidates').catch(() => ({ providers: [] })),
+            // 更新信息拿不到不该拖垮整页：号池本身还能用。
+            request('/api/update').catch(() => null),
           ])
           setState(next)
           setCandidates(list.providers || [])
+          if (version !== null && version !== undefined) setUpdate(version.update ?? null)
           setError(null)
         } catch (failure) {
           setError(failure.message)
@@ -1301,6 +1316,96 @@ window.__ModuleLoader__.load({
 
       const style = h('style', { key: 'klp-style' }, CSS)
 
+      // 更新条。原则：默认安静，只有真有事（有新版 / 装完待重启 / 出错）才显眼。
+      // 版本号永远露出来，用户随时能知道自己在用哪一版。
+      const checkNow = async () => {
+        setUpdateBusy('check')
+        setUpdateNotice(null)
+        try {
+          const answer = await request('/api/update/check', {})
+          setUpdate(answer.update ?? null)
+          const result = answer.result ?? {}
+          if (result.ok !== true) {
+            setUpdateNotice({ tone: 'bad', text: result.error || '检查更新失败' })
+          } else if (result.newer === true) {
+            setUpdateNotice({ tone: 'info', text: `有新版本 ${result.latestVersion}` })
+          } else {
+            setUpdateNotice({ tone: 'ok', text: '已经是最新版' })
+          }
+        } catch (failure) {
+          setUpdateNotice({ tone: 'bad', text: failure.message })
+        } finally {
+          setUpdateBusy(null)
+        }
+      }
+
+      const installLatest = async () => {
+        const target = update?.lastCheck?.latestVersion
+        const confirmed = await ask({
+          kind: 'confirm',
+          title: '更新号池插件',
+          body: target === undefined
+            ? '下载并安装最新版？装完要重启 DS Bot 才生效。'
+            : `下载并安装 ${target}？装完要重启 DS Bot 才生效，当前号池配置和冷却记录不会丢。`,
+          confirmLabel: '开始更新',
+        })
+        if (confirmed === null) return
+        setUpdateBusy('install')
+        setUpdateNotice(null)
+        try {
+          const answer = await request('/api/update/apply', target === undefined ? {} : { version: target })
+          setUpdate(answer.update ?? null)
+          const result = answer.result ?? {}
+          setUpdateNotice({
+            tone: 'ok',
+            text: result.version === undefined
+              ? '更新完成，重启 DS Bot 后生效'
+              : `已装好 ${result.version}，重启 DS Bot 后生效`,
+          })
+        } catch (failure) {
+          setUpdateNotice({ tone: 'bad', text: failure.message })
+        } finally {
+          setUpdateBusy(null)
+        }
+      }
+
+      const updateBar = (() => {
+        if (update === null) return null
+        const running = update.runningVersion
+        const installed = update.installedVersion
+        const check = update.lastCheck
+        const newer = check !== undefined && check !== null && check.ok === true && check.newer === true
+        const pending = update.pendingRestart === true
+        const versionText = installed !== undefined && installed !== running
+          ? `${installed}（正在跑 ${running}）`
+          : `${running ?? installed ?? '未知'}`
+        return h('div', { className: 'klp-up' },
+          h('span', { className: 'klp-up-ink' },
+            '号池插件 ',
+            h('b', { className: 'klp-up-ver' }, versionText),
+            pending ? ' · 已装好新版，重启 DS Bot 后生效' : ''),
+          updateNotice === null
+            ? null
+            : h('span', {
+              className: `klp-chip ${updateNotice.tone === 'bad' ? 'klp-bad' : updateNotice.tone === 'ok' ? 'klp-ok' : 'klp-warn'}`,
+            }, updateNotice.text),
+          newer && updateNotice === null
+            ? h('span', { className: 'klp-chip klp-warn' }, `新版 ${check.latestVersion}`)
+            : null,
+          h('span', { className: 'klp-up-acts' },
+            btn(updateBusy === 'check' ? '检查中…' : '检查更新', checkNow, {
+              disabled: updateBusy !== null || update.busy === true,
+            }),
+            newer || pending
+              ? btn(updateBusy === 'install' ? '安装中…' : (pending ? '重新安装' : '一键更新'), installLatest, {
+                solid: true,
+                disabled: updateBusy !== null || update.busy === true,
+              })
+              : null,
+          ),
+        )
+      })()
+
       const dialogNode = dialog === null ? null : h('div', {
         className: 'klp-scrim',
         role: 'presentation',
@@ -1357,6 +1462,7 @@ window.__ModuleLoader__.load({
         style,
         head,
         band,
+        updateBar,
         h('p', { className: 'klp-note' },
           '每个号池在模型选择器里是一条独立线路：成员、顺序、冷却各记各的。点「复制」得到一个新池，再改名即可。'),
         pools.length === 0 && state !== null

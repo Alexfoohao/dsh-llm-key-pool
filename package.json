@@ -1,47 +1,49 @@
 {
-    "name":  "dsh-llm-key-pool",
-    "version":  "0.5.3",
-    "description":  "Key pools for DeepSeek Harness: aggregate several configured model routes behind one route with automatic failover, per-pool cooldown, and an in-app settings panel.",
-    "type":  "module",
-    "main":  "index.js",
-    "exports":  {
-                    ".":  "./index.js",
-                    "./client":  "./client.js",
-                    "./package.json":  "./package.json",
-                    "./locale/*.json":  "./locale/*.json",
-                    "./icon":  "./icon.svg"
-                },
-    "files":  [
-                  "index.js",
-                  "client.js",
-                  "panel.html",
-                  "cordis.patch.yml",
-                  "locale/en.json",
-                  "locale/zh.json",
-                  "icon.svg",
-                  "README.md",
-                  "INSTALL.md"
-              ],
-    "engines":  {
-                    "node":  "\u003e=22"
-                },
-    "dsh":  {
-                "bundle":  {
-                               "patch":  "./cordis.patch.yml"
-                           },
-                "client":  {
-                               "platform":  "web",
-                               "immediately":  true
-                           }
-            },
-    "keywords":  [
-                     "dsh",
-                     "dsh-plugin",
-                     "deepseek-harness",
-                     "llm",
-                     "quota",
-                     "failover",
-                     "api-key"
-                 ],
-    "license":  "MIT"
+  "name": "dsh-llm-key-pool",
+  "version": "0.6.0",
+  "description": "Key pools for DeepSeek Harness: aggregate several configured model routes behind one route with automatic failover, per-pool cooldown, an in-app settings panel, and built-in self-update.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./updater": "./updater.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "updater.js",
+    "panel.html",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "README.md",
+    "INSTALL.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "llm",
+    "quota",
+    "failover",
+    "api-key"
+  ],
+  "license": "MIT"
 }

@@ -729,6 +729,60 @@ async function mountPlugin(config, inners, extra = {}) {
   await new Promise(resolve => setTimeout(resolve, 100))
 }
 
+// 3o. 自更新接口：能读状态、能查新版、能拒绝往回装
+{
+  const port = 4188
+  const { dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+    { a: okInner('A') },
+  )
+  await new Promise(resolve => setTimeout(resolve, 300))
+  const base = `http://127.0.0.1:${port}`
+  const post = (path, body) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+
+  const snapshot = await (await fetch(`${base}/api/update`)).json()
+  eq('更新/状态接口可用', snapshot.ok, true)
+  check('更新/带运行中版本', typeof snapshot.update.runningVersion === 'string', snapshot.update.runningVersion)
+  check('更新/带磁盘版本', typeof snapshot.update.installedVersion === 'string', snapshot.update.installedVersion)
+  eq('更新/刚装完不需要重启', snapshot.update.pendingRestart, false)
+  eq('更新/默认开着自动检查', snapshot.update.enabled, true)
+  eq('更新/默认源是发布站', snapshot.update.indexUrl, 'https://mymota.pro/dsh/index.json')
+  check('更新/白名单只有发布站', Array.isArray(snapshot.update.allowHosts) && snapshot.update.allowHosts.includes('mymota.pro'))
+
+  // 查一次：这里真连发布源。连不上就当跳过，不让离线环境判红。
+  const checked = await (await post('/api/update/check', {})).json()
+  eq('更新/检查接口可用', checked.ok, true)
+  if (checked.result.ok === true) {
+    check('更新/查到最新版本号', typeof checked.result.latestVersion === 'string', checked.result.latestVersion)
+    check('更新/检查后状态里有结论', checked.update.lastCheck !== null && checked.update.lastCheck !== undefined)
+  } else {
+    check('更新/连不上发布源也给中文原因', typeof checked.result.error === 'string' && checked.result.error.length > 0)
+  }
+
+  // 往回装必须被拒：这条防的是"点了更新反而降级"。
+  const downgrade = await post('/api/update/apply', { version: '0.0.1' })
+  eq('更新/拒绝往回装', downgrade.status, 400)
+  const downgradeBody = await downgrade.json()
+  check('更新/拒绝时说明原因', /不往回装/.test(downgradeBody.error ?? ''), downgradeBody.error)
+
+  // 不可信的版本号不该被当成"要装的东西"直接下。
+  const bogus = await post('/api/update/apply', { version: '不是版本号' })
+  eq('更新/非法版本号被拒', bogus.status, 400)
+
+  // 设置开关只改内存。
+  const off = await (await post('/api/update/settings', { autoUpdateCheck: false })).json()
+  eq('更新/能关掉自动检查', off.update.enabled, false)
+  const on = await (await post('/api/update/settings', { autoUpdateCheck: true })).json()
+  eq('更新/能再打开', on.update.enabled, true)
+
+  dispose()
+  await new Promise(resolve => setTimeout(resolve, 100))
+}
+
 // 3p. 服务商被删掉之后：成员标成「已删除」，轮转直接跳过它，能一键清出去
 {
   const { registered, tools } = await mountPlugin(
