@@ -132,6 +132,23 @@ window.__ModuleLoader__.load({
 .klp-card.klp-dragging{opacity:.5}
 .klp-card.klp-drop-before{box-shadow:inset 0 3px 0 var(--klp-accent)}
 .klp-card.klp-drop-after{box-shadow:inset 0 -3px 0 var(--klp-accent)}
+/* 成员卡片：左右自动铺满、窄屏自动单列。每张卡自上而下是「谁 → 状态 → 操作」。 */
+.klp-members{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:10px;padding:2px 0}
+.klp-member{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:.5px solid var(--klp-line-weak);border-radius:var(--klp-r2);background:var(--klp-card);cursor:grab;min-width:0}
+.klp-member:hover{background:var(--klp-hover)}
+.klp-member.klp-dragging{opacity:.4}
+.klp-member.klp-drop-before{box-shadow:inset 3px 0 0 var(--klp-accent)}
+.klp-member.klp-drop-after{box-shadow:inset -3px 0 0 var(--klp-accent)}
+.klp-member:focus-visible{outline:2px solid var(--klp-accent);outline-offset:-2px}
+.klp-member-head{display:flex;align-items:center;gap:8px;min-width:0}
+/* 优先级徽章：既是显示也是入口（下拉）。数字全卡片只出现这一次。 */
+.klp-priority{flex:none;width:26px;height:26px;border-radius:999px;border:none;padding:0;text-align:center;text-align-last:center;font:600 12px/1 var(--klp-mono);font-variant-numeric:tabular-nums;cursor:pointer;outline:none;appearance:none;-webkit-appearance:none}
+.klp-priority.pr-1{background:var(--klp-accent);color:#fff}
+.klp-priority.pr-2{background:var(--klp-accent);color:#fff;opacity:.55}
+.klp-priority.pr-n{background:var(--klp-chip);color:var(--klp-ink3)}
+.klp-priority:focus-visible{outline:2px solid var(--klp-accent);outline-offset:2px}
+.klp-member-name{flex:1;min-width:0;font-size:13px;line-height:19px}
+.klp-member-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px;border-top:.5px solid var(--klp-line-weak)}
 .klp-mono{font-family:var(--klp-mono);font-size:11.5px;line-height:16px;color:var(--klp-ink3);word-break:break-word}
 .klp-cell{font-size:13px;line-height:19px;color:var(--klp-ink);word-break:break-word;overflow-wrap:anywhere}
 /* 长内容截断成两行，鼠标悬停看全文；不靠拉宽表格换可读性。 */
@@ -293,6 +310,10 @@ window.__ModuleLoader__.load({
       }
       const accent = palette && palette.accent
       if (typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent)) {
+        // 强调色要同时覆盖 --klp-accent：优先级徽章、聚焦框、拖动落点都吃它。
+        // 以前只铺给了实心按钮，于是设置页的徽章是 DS Bot 的固定业务色（多半是蓝），
+        // 而独立面板读的是主题 accent（比如这套自建主题的绿）—— 两边颜色对不上。
+        out['--klp-accent'] = accent
         out['--klp-solid-fill'] = accent
         out['--klp-solid-fill-hover'] = `color-mix(in srgb, ${accent} 84%, ${isDark ? '#ffffff' : '#000000'})`
         out['--klp-solid-ink'] = onInk(accent)
@@ -559,8 +580,10 @@ window.__ModuleLoader__.load({
      */
     let dragState = null
 
-    function dragSide(event, node) {
+    function dragSide(event, node, axis) {
       const rect = node.getBoundingClientRect()
+      // 成员是横向铺的卡片，落点按左右半边算；池卡片是纵向堆的，按上下半边算。
+      if (axis === 'x') return event.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
       return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
     }
 
@@ -609,7 +632,7 @@ window.__ModuleLoader__.load({
           event.preventDefault()
           event.stopPropagation()
           if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-          const side = dragSide(event, event.currentTarget)
+          const side = dragSide(event, event.currentTarget, options.axis)
           if (options.mark !== side) options.onMark(side)
         },
         onDragLeave: (event) => {
@@ -621,7 +644,7 @@ window.__ModuleLoader__.load({
           event.preventDefault()
           event.stopPropagation()
           const from = dragState.key
-          const side = dragSide(event, event.currentTarget)
+          const side = dragSide(event, event.currentTarget, options.axis)
           options.onMark(null)
           dragState = null
           try {
@@ -855,10 +878,14 @@ window.__ModuleLoader__.load({
       const ready = pool.readyCount === undefined ? pool.members.filter(member => member.ready).length : pool.readyCount
       const cooling = pool.coolingCount ?? 0
       const dead = pool.deadCount ?? 0
+      // 半开：冷却到期但此前被撞回来过。它们随时能派，只是先让着别人 —— 概要里
+      // 单独列出来，否则用户看到"3 成员 · 1 可用"会以为另外两个都在硬冷却。
+      const halfOpenCount = pool.members.filter(member => member.halfOpen === true).length
       const save = (name) => props.run(() => request('/api/pool/rename', { route: pool.route, name }))
 
       const summary = [`${total} 成员`, `${ready} 可用`]
       if (cooling > 0) summary.push(`${cooling} 冷却`)
+      if (halfOpenCount > 0) summary.push(`${halfOpenCount} 待观察`)
       if (dead > 0) summary.push(`${dead} 已删除`)
       if (cooling > 0 && pool.nextRecoverySeconds) summary.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
@@ -893,6 +920,15 @@ window.__ModuleLoader__.load({
         btn(pool.shareCooldown ? '冷却：共享' : '冷却：独立', () => props.run(() => (
           request('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
         )), { title: '独立 = 冷却只记在这个池；共享 = 与同样开了共享的池共用一份账' }),
+        // 调度方式：默认按优先级（成员行上的序号就是尝试顺序）。切成轮流分流后，
+        // 每个请求换一条线，成员上原来的权重配比重新生效。
+        btn(pool.rotation ? '调度：轮流分流' : '调度：按优先级', () => props.run(() => (
+          request('/api/pool/rotation', { route: pool.route, rotation: !pool.rotation })
+        )), {
+          title: pool.rotation
+            ? '当前每条线轮流当头、按权重分份额。点一下改成「按优先级」：永远先试 1 号，用不了才往后'
+            : '当前永远先试 1 号，冷却或失败才往后。点一下改成「轮流分流」：每个请求换一条线，按权重分份额',
+        }),
         btn('↑', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: -1 })), {
           disabled: props.index === 0, icon: true, title: '整体上移',
         }),
@@ -968,8 +1004,21 @@ window.__ModuleLoader__.load({
           : member.enabled === false
             ? h('span', { className: 'klp-status klp-tone-dim' }, '已停用')
             : member.cooling
-              ? h('span', { className: 'klp-status klp-tone-warn' }, `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText(member) === '' ? '' : ` · ${reasonText(member)}`}`)
-              : h('span', { className: 'klp-status klp-tone-ok' }, '可用')
+              ? h('span', {
+                className: 'klp-status klp-tone-warn',
+                title: member.lastMessage === undefined
+                  ? undefined
+                  : `上游原文：${String(member.lastMessage).slice(0, 400)}`,
+              }, `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText(member) === '' ? '' : ` · ${reasonText(member)}`}`)
+              // 半开：冷却刚到期，但这条线此前被撞回来过。它随时能被派，只是池里还有
+              // 别的可用成员时先让着别人，免得一解封就又挨一次 429。如实显示，不然
+              // 用户会误以为「已经好了」。
+              : member.halfOpen
+                ? h('span', {
+                  className: 'klp-status klp-tone-warn',
+                  title: '冷却已到期，但它上次解封时又失败过。池里还有别的可用成员时先不派它，只剩它时才放行；连续失败越多次，续冷时间按 2 的幂拉长（最多 6 小时）。想立刻放回轮转就点卡片头的「清冷却」。',
+                }, `待观察${typeof member.probeFails === 'number' && member.probeFails > 0 ? ` · 已试 ${member.probeFails} 次` : ''}`)
+                : h('span', { className: 'klp-status klp-tone-ok' }, '可用')
 
         // 统计只留用户真正会看的三样：冷却（已在状态那一行）、消耗 token、
         // 延迟与缓存率。入出明细、吐字速度和成功/失败次数都塞进悬停提示。
@@ -1004,6 +1053,26 @@ window.__ModuleLoader__.load({
             `${member.label} 的思考档位`,
           )
 
+        // 优先级：1 最优先。它不单独存字段，就是成员在池里的位置 —— 改数字等于
+        // 把这一行挪到对应位置，和拖动排序落到同一件事上，界面怎么排调度就怎么试。
+        // 只在顶部出现一次（做成可点的圆形徽章），底部不再重复一遍数字。
+        const currentPriority = index + 1
+        const priorityChoices = pool.members.map((_, position) => ({
+          value: String(position + 1),
+          label: `${position + 1}`,
+        }))
+        // 颜色只用来突出「谁排在最前面」：1 号实心强调色，2-3 号淡一档，其余中性。
+        const priorityTone = currentPriority === 1 ? 'pr-1' : currentPriority <= 3 ? 'pr-2' : 'pr-n'
+        const priorityCell = h('select', {
+          className: `klp-priority ${priorityTone}`,
+          value: String(currentPriority),
+          'aria-label': `${member.label} 的优先级`,
+          title: `优先级 ${currentPriority}：1 最优先，数字越小越先派给它；前面用不了才轮到后面的`,
+          onChange: event => props.run(() => request('/api/member/priority', {
+            route: pool.route, label: member.label, priority: Number(event.target.value),
+          })),
+        }, priorityChoices.map(item => h('option', { key: item.value, value: item.value }, item.label)))
+
         // 拖这一行 = 拖这个成员；只在同一个池内部换位。键盘用户用 Alt+↑/↓ 走同一个接口。
         const rowDrag = dragProps({
           kind: `member:${pool.route}`,
@@ -1033,60 +1102,53 @@ window.__ModuleLoader__.load({
           },
         }
         const rowClass = [
+          'klp-member',
           dragging === member.label ? 'klp-dragging' : '',
           rowMark.key === member.label && rowMark.side !== null ? `klp-drop-${rowMark.side}` : '',
         ].filter(name => name !== '').join(' ')
 
-        return h('tr', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag, rowKeys),
-          h('td', { className: 'klp-td klp-mono klp-rank' }, String(index + 1)),
-          // 成员、容量、服务商、模型合成一格：都是「这个号是谁」，分三列会把每列
-          // 挤到只剩几个字宽。合成一格后给足宽度，长名字两行截断、悬停看全文。
-          h('td', { className: 'klp-td' },
-            h('div', { className: 'klp-cell klp-clip', title: member.label }, member.label),
-            h('div', { className: 'klp-mono klp-clip', title: capacityText(member) }, capacityText(member)),
-            h('div', { className: 'klp-mono klp-clip', title: `${member.provider} / ${member.model}` },
-              `${member.provider} / ${member.model}`),
+        // 一张卡 = 一个服务商。刻意做减法：默认只留「谁 / 能不能用 / 消耗多少」三样，
+        // 服务商全名、模型号、上下文容量、成败次数、上游原文全部进悬停 —— 这些平时
+        // 不用看，摊在卡片上只会把「哪个能用」这件事淹掉。
+        const showProbe = probeInfo !== null && (probeInfo.tone === 'warn' || probeInfo.tone === 'bad')
+        return h('div', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag, rowKeys),
+          h('div', { className: 'klp-member-head' },
+            priorityCell,
+            h('div', {
+              className: 'klp-cell klp-clip klp-member-name',
+              title: [
+                member.label,
+                `${member.provider} / ${member.model}`,
+                capacityText(member),
+              ].filter(text => text !== '').join('\n'),
+            }, member.label),
+            status,
           ),
-          h('td', { className: 'klp-td' },
-            h('div', {}, status),
-            usage === ''
-              ? null
-              : h('div', { className: 'klp-mono klp-clip', title: usageTip }, usage),
-            // 检测结论：通不通 + 推理开没开。推理那一条最容易被误读，所以常驻显示。
-            probeInfo === null
-              ? null
-              : h('div', {
-                className: `klp-mono klp-clip klp-clip-1 klp-tone-${probeInfo.tone}`,
-                title: probeInfo.title,
-              }, probeInfo.text),
-            // 最近 24 小时直方：这条线什么时候在干活、量有多大，一眼看完。
-            member.series === undefined
-              ? null
-              : h('div', { className: 'klp-mono', style: { marginTop: 4 } }, sparkline(member.series)),
-            // 原始报错留一行（悬停看全文）：翻成「额度用尽」之后，排查时还得看得到
-            // 上游到底回了哪个码。
-            member.cooling && member.lastMessage
-              ? h('div', {
-                className: 'klp-mono klp-clip klp-clip-1',
-                title: member.lastMessage,
-              }, member.lastMessage.replace(/\s+/g, ' '))
-              : null,
-          ),
-          h('td', { className: 'klp-td klp-ops' }, effortCell,
+          usage === ''
+            ? null
+            : h('div', {
+              className: 'klp-mono klp-clip',
+              title: [usageTip, capacityText(member)].filter(text => text !== '').join('\n'),
+            }, usage),
+          // 检测只有在「不对劲」时才冒出来占一行：推理没生效、或探不通。通过的结论
+          // 留在按钮的悬停里，不占版面。
+          showProbe
+            ? h('div', {
+              className: `klp-mono klp-clip klp-clip-1 klp-tone-${probeInfo.tone}`,
+              title: probeInfo.title,
+            }, probeInfo.text)
+            : null,
+          h('div', { className: 'klp-member-ops' }, effortCell,
             h('div', { className: 'klp-acts' },
-              btn('↑', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: -1 })), {
-                disabled: index === 0, icon: true, title: '往前排（先试它）',
-              }),
-              btn('↓', () => props.run(() => request('/api/member/move', { route: pool.route, label: member.label, dir: 1 })), {
-                disabled: index === pool.members.length - 1, icon: true, title: '往后排',
-              }),
               btn(probing[member.label] ? '检测中' : '检测', () => probeOne(member.label), {
                 disabled: probing[member.label] === true,
-                title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
+                title: probeInfo === null
+                  ? '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却'
+                  : `上次检测：${probeInfo.text}`,
               }),
               btn(member.enabled === false ? '启用' : '停用', () => props.run(() => (
                 request('/api/member/toggle', { route: pool.route, label: member.label, enabled: member.enabled === false })
-              )), { title: member.enabled === false ? '放回轮转' : '暂时不让它参与轮转，冷却和统计都保留' }),
+              )), { title: member.enabled === false ? '放回调度' : '暂时不让它参与调度，冷却和统计都保留' }),
               btn('移除', () => props.run(() => request('/api/member/remove', { route: pool.route, label: member.label })), {
                 disabled: pool.members.length <= 1, danger: true, title: '从池里去掉（不影响服务商配置）',
               }),
@@ -1095,27 +1157,13 @@ window.__ModuleLoader__.load({
         )
       })
 
-      const table = h('table', { className: 'klp-table' },
-        // 固定列宽，只留两列弹性：给名字和状态各一半，操作列按 5 个按钮算死宽度。
-        h('colgroup', {},
-          h('col', { className: 'klp-col-rank' }),
-          h('col', { className: 'klp-col-who' }),
-          h('col', {}),
-          h('col', { className: 'klp-col-ops' }),
-        ),
-        h('thead', {}, h('tr', {},
-          h('th', { className: 'klp-th', scope: 'col' }, '序'),
-          h('th', { className: 'klp-th', scope: 'col' }, '成员 / 容量 / 服务商'),
-          h('th', { className: 'klp-th', scope: 'col' }, '状态 / 统计'),
-          h('th', { className: 'klp-th klp-th-ops', scope: 'col' }, '思考 / 操作'),
-        )),
-        h('tbody', {}, rows),
-      )
+      // 成员不再用表格：每个服务商一张卡片，左右自动铺满、窄屏自动单列。
+      const memberGrid = h('div', { className: 'klp-members' }, rows)
 
       return h('div', Object.assign({ className: cardClass }, cardDrag, cardKeys),
         head,
         summaryBand(pool),
-        h('div', { className: 'klp-scroll' }, table),
+        memberGrid,
         h('div', { className: 'klp-foot' },
           h(AddMember, {
             candidates: props.candidates,

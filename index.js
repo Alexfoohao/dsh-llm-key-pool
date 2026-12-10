@@ -44,7 +44,7 @@ import {
 export const name = 'llm-key-pool'
 export const inject = ['llm']
 
-const STATE_VERSION = 2
+const STATE_VERSION = 4
 const DEFAULT_ROUTE = 'pool'
 const DEFAULT_DISPLAY_NAME = '号池 1'
 /**
@@ -308,6 +308,59 @@ const PROBE_RESULT_TTL_MS = 15 * 60 * 1000
 const PROBE_MIN_GAP_MS = 5 * 1000
 
 /**
+ * 半开探测：冷却到期后不直接把成员放回满额轮转，先让它「只在没人可用时才被碰」。
+ *
+ * 为什么需要：`blockedUntil` 一到点，成员立刻回到候选表第一位，下一条真请求就是
+ * 拿它当靶子。可上游额度往往还没回来，于是烧掉一次机会、整轮再卡一次，接着又进
+ * 冷却 —— 这就是「解封一打又 429」的循环。LiteLLM 的 cooldown 恢复是带验证的。
+ *
+ * 做法：续期冷却时记下「它已经探失败几次」（probeFails）。冷却到期后：
+ *  - 还有别的可用成员 → 跳过它，让别人接（不烧它的机会）；
+ *  - 全池只剩它一个 → 放行，但这次成功后要重新验一遍才算真恢复。
+ * 连续探失败越多次，续冷时间按 2 的幂拉长，上限 6 小时。
+ */
+const HALF_OPEN_MAX_BACKOFF_MS = 6 * 60 * 60 * 1000
+
+/**
+ * 上游明确给出的恢复时刻，最长认多久。
+ *
+ * 为什么要有个上限：错误文案里偶尔会出现一个荒谬的年份（上游 bug、或者别的地方的
+ * 时间戳被正则误抓），真按它算就等于把这个号永久钉死，比不解析还糟。
+ *
+ * 为什么是 90 天而不是更短：月额度、周额度的真实恢复时刻动辄在 3～30 天之后
+ * （doubao 的月额度写的是「reset at 2026-12-10」，open-design 的 coding plan
+ * 写的是 reset_at 明天），拿一个「两倍默认值」的窄封顶去截，会把真实恢复时刻
+ * 砍掉一大半 —— 到点放回去，上游照样 402，白撞一轮又回到原点。宁可等它自己
+ * 到点，也不提前放回。
+ */
+const MAX_TRUSTED_RESET_MS = 90 * 24 * 60 * 60 * 1000
+
+/**
+ * 会话粘性：同一个会话尽量固定在同一条成员线上。
+ *
+ * 为什么重要：上游的前缀缓存是按「同一份前缀」命中的。轮转每次请求都重新排游标，
+ * 同一段对话每隔一轮就换一条线，缓存全部作废 —— 界面上看到的缓存率低，有很大
+ * 一部分是插件自己把缓存拆了。OpenRouter 的 provider 会话亲和、LiteLLM 的
+ * 按会话固定 deployment 都是这个目的。
+ *
+ * TTL 取 30 分钟：一次对话里相邻两轮的间隔通常远小于它，而半小时后旧会话的
+ * 前缀缓存也已经过期，粘着没有收益，反而让负载全压在同一条线上。
+ */
+const STICKY_TTL_MS = 30 * 60 * 1000
+/** 粘性表最多记多少条会话，防止长跑之后无限膨胀。 */
+const STICKY_MAX_ENTRIES = 512
+
+/**
+ * 状态写入磁盘的合并延迟。
+ *
+ * 以前每一次用量记账都同步 writeFileSync + renameSync，模型每答完一次就在事件循环
+ * 上做一次磁盘写 —— 并发一上来就是肉眼可见的顿。改成脏标记 + 尾部去抖：
+ * 用量这类"丢了最多少算一点统计"的写入合并成一次；冷却账本这类"丢了会错放成员"
+ * 的写入仍然立刻落盘（见 writeState 的 immediate 用法）。
+ */
+const PERSIST_DEBOUNCE_MS = 1000
+
+/**
  * 探针该发哪一档思考强度。
  *
  * 「检测」要回答的是「这个号的推理到底开没开」，所以必须真的发一档出去、再看上游
@@ -560,11 +613,17 @@ export function resolvePool(raw, index, takenRoutes = new Set()) {
     // false = 这个池的冷却只记在自己账上（默认）；true = 与同 keyGroup 的其他池共享。
     shareCooldown: raw.shareCooldown === true,
     /**
-     * false = 关掉轮转，永远按成员顺序从头试（旧行为，排查时用）。
-     * 默认 true：每个请求把「轮到的那一个」转成第一位，负载平均落到每条活着的线上。
-     * 老配置没有这个字段，读出来就是 true，行为自动变好，不用改任何现有池。
+     * 调度方式。
+     *
+     * false（默认）= 按优先级：永远从第 1 位开始试，它冷却/失败/停用了才往后走。
+     * true = 轮流分流：每个请求把「轮到的那一个」转成第一位，负载平均落到每条线上，
+     *        成员上的 weight 决定各自占多少份额。
+     *
+     * 默认改成「按优先级」是因为成员行现在显示的就是优先级序号：如果同时还在
+     * 偷偷轮转，界面上写着「1 号最优先」，实际却轮着派，那界面就等于说谎。
+     * 想要分流在池卡片上切一下即可，切回去原来的 weight 配比还在。
      */
-    rotation: raw.rotation !== false,
+    rotation: raw.rotation === true,
   }
 }
 
@@ -679,6 +738,16 @@ export function resolveConfig(config = {}) {
       ? config.updateAllowHosts.filter(item => typeof item === 'string' && item.length > 0)
       : DEFAULT_ALLOW_HOSTS,
     updateCheckIntervalMs: Math.max(60_000, Math.trunc(asPositiveNumber(config.updateCheckIntervalMs, UPDATE_CHECK_INTERVAL_MS))),
+    /**
+     * 半开探测：冷却到期后不裸奔放回轮转，先按"全池只剩它才碰"的半开状态观察。
+     * 默认开。关掉就回到旧行为：blockedUntil 一到点立刻满额放回。
+     */
+    halfOpenEnabled: config.halfOpenEnabled !== false,
+    /**
+     * 会话粘性：同一会话（DSH 给每个请求盖的 sessionId）尽量固定同一条成员线，
+     * 保住上游前缀缓存。默认开。关掉就每次请求都按轮转游标重新排。
+     */
+    stickyEnabled: config.stickyEnabled !== false,
   }
 }
 
@@ -763,19 +832,35 @@ function hostAppearance() {
 // ---------- 状态（落盘） ----------
 
 function emptyState() {
-  return { version: STATE_VERSION, pools: {}, groups: {} }
+  return { version: STATE_VERSION, pools: {}, groups: {}, cursors: {} }
 }
 
 function readState(path) {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    if (parsed === null || typeof parsed !== 'object' || parsed.version !== STATE_VERSION) return emptyState()
+    if (parsed === null || typeof parsed !== 'object') return emptyState()
+    // 版本不匹配一律当成"第一次见"重来。以前是硬比 STATE_VERSION，抬一次版本
+    // 就等于把所有人的号池定义和冷却账本一次性扔掉 —— 迁移不写就没得救。
+    const version = typeof parsed.version === 'number' ? parsed.version : 0
+    if (version < 1 || version > STATE_VERSION) return emptyState()
     if (parsed.pools === null || typeof parsed.pools !== 'object') return emptyState()
     if (parsed.groups === null || typeof parsed.groups !== 'object') return emptyState()
+    const pools = { ...parsed.pools }
+    // v3 → v4：0.6.3 起界面上的成员数字是「优先级」，默认调度也随之改成按优先级。
+    // 老状态里存着 rotation: true（那是当时「默认开轮转」写进去的，不是用户主动
+    // 选的），这里统一翻成 false —— 否则界面上写着「1 号最优先」，背后还在轮着派，
+    // 界面等于在说谎。用户以后自己切回轮流分流会存成 true，那时不再被改。
+    if (version < 4) {
+      for (const record of Object.values(pools)) {
+        if (record !== null && typeof record === 'object') record.rotation = false
+      }
+    }
     return {
       version: STATE_VERSION,
-      pools: { ...parsed.pools },
+      pools,
       groups: { ...parsed.groups },
+      // v2 之前没有游标：补空对象，下次派工照常从 0 起。
+      cursors: parsed.cursors !== null && typeof parsed.cursors === 'object' ? { ...parsed.cursors } : {},
     }
   } catch {
     // 文件不存在、被手改坏、或读到半截：都当空状态重来。绝不能因为状态文件
@@ -784,7 +869,12 @@ function readState(path) {
   }
 }
 
-function writeState(path, state) {
+/**
+ * 真正落盘的那一步（同步，原子替换）。
+ *
+ * 只在写盘节流器决定"现在写"的时候被调，以及进程退出前强制 flush 时被调。
+ */
+function writeStateNow(path, state) {
   try {
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp`
@@ -793,6 +883,87 @@ function writeState(path, state) {
   } catch {
     // 落盘失败只影响"重启后还记得"这件事，当前进程内的冷却照样有效。
   }
+}
+
+/**
+ * 进程退出时要把没落盘的统计写出去。钩子必须是**模块级单例**：
+ * 每个 apply 各挂一次（测试里一次流程会 mount 十几个），进程的监听器上限是 10，
+ * 挂满就报 MaxListenersExceededWarning —— 那不是"内存泄漏"，是真会丢最后一段统计。
+ */
+const pendingFlush = new Set()
+let exitHookInstalled = false
+
+function installExitHook() {
+  if (exitHookInstalled) return
+  exitHookInstalled = true
+  const onExit = () => {
+    for (const flush of pendingFlush) {
+      try {
+        flush()
+      } catch {
+        // 退出路径上任何异常都不该再抛出去。
+      }
+    }
+    pendingFlush.clear()
+  }
+  for (const event of ['beforeExit', 'SIGINT', 'SIGTERM']) {
+    try {
+      process.on(event, onExit)
+    } catch {
+      // 某些宿主环境不允许监听信号；退出时少写一次盘不影响正确性。
+    }
+  }
+}
+
+/**
+ * 写盘节流器：把「每来一个请求就同步写一次盘」改成「一秒内的变更合并成一次写」。
+ *
+ * 两种写入：
+ *  - `writeState()`        —— 可以合并的变更（用量记账、游标推进）。丢了顶多少算一点统计，
+ *                            下次任何一次写盘都会把它带上。
+ *  - `writeState(true)`    —— 必须立刻落盘的变更（冷却账本、号池定义）。丢了会把
+ *                            一个已经失效的成员放回调度，不能等。
+ *
+ * 进程退出（beforeExit / SIGINT / SIGTERM）时强制 flush，不让最后一段统计凭空消失。
+ */
+function createStateWriter(path, state) {
+  let timer
+  let dirty = false
+
+  const flush = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (!dirty) return
+    dirty = false
+    writeStateNow(path, state)
+  }
+
+  const writer = (immediate = false) => {
+    if (immediate) {
+      dirty = true
+      flush()
+      return
+    }
+    dirty = true
+    if (timer !== undefined) return
+    timer = setTimeout(() => {
+      timer = undefined
+      if (dirty) {
+        dirty = false
+        writeStateNow(path, state)
+      }
+    }, PERSIST_DEBOUNCE_MS)
+    // 这个定时器不该拖住进程退出：真退出时走 flush。
+    if (typeof timer?.unref === 'function') timer.unref()
+  }
+
+  writer.flush = flush
+  pendingFlush.add(flush)
+  installExitHook()
+
+  return writer
 }
 
 /** 号池定义转成可落盘的样子（去掉函数、保持顺序）。 */
@@ -1045,13 +1216,37 @@ class KeyPoolAdapter {
     let lastFailure
     let skippedCooling = 0
 
+    // 会话粘性：同一个会话尽量派回上一条成员线，保住上游前缀缓存。
+    // 只在它仍然"能派"（ready）时才粘；冷却了、抖动、不支持这档就照常轮到下一个，
+    // 不让一次坏的绑定把整个会话卡死。
+    if (this.plugin.stickyOn && typeof options.sessionId === 'string' && options.sessionId.length > 0) {
+      const pinned = this.plugin.stickyMember(pool, options.sessionId)
+      if (pinned !== undefined) {
+        const index = candidates.findIndex(item => item.label === pinned)
+        if (index > 0 && this.plugin.memberState(pool, candidates[index]) === 'ready') {
+          const [hit] = candidates.splice(index, 1)
+          candidates = [hit, ...candidates]
+        }
+      }
+    }
+
+    // 半开探测：先把这条线分成"现在就能派"和"只是冷却到期"两组。
+    // 只要池里还有任何一条 ready 的线，半开的就先别碰 —— 它可能额度根本没回来，
+    // 碰一次就是白烧一次机会、还要再进一轮冷却。全池只剩半开的线时才放行。
+    const readyMembers = []
+    const halfOpenMembers = []
     for (const member of candidates) {
+      const status = this.plugin.memberState(pool, member)
+      if (status === 'ready') readyMembers.push(member)
+      else if (status === 'half-open') halfOpenMembers.push(member)
+    }
+    const queue = readyMembers.length > 0 ? readyMembers : halfOpenMembers
+    // 界面上"几个在冷却"只算硬挡的那批；半开的线是"随时能上，只是先让着别人"。
+    skippedCooling = candidates.filter(member => this.plugin.memberState(pool, member) === 'blocked').length
+
+    for (const member of queue) {
       if (attempted >= limit) break
       if (signal?.aborted) break
-      if (this.plugin.cooling(pool, member)) {
-        skippedCooling += 1
-        continue
-      }
       // 一分钟错误率过高：这条线现在不稳，先跳过，让别人接。它没有进冷却账本，
       // 六十秒后样本滚出窗口就自动回到候选里。
       if (this.plugin.erratic(pool, member)) {
@@ -1110,6 +1305,8 @@ class KeyPoolAdapter {
               }
               this.plugin.markHealthy(pool, member)
               this.plugin.noteSample(pool, member, true)
+              // 这次会话落在谁身上：下一轮尽量还派给它，保住上游前缀缓存。
+              this.plugin.pinSticky(pool, options.sessionId, member.label)
               this.plugin.recordUsage(pool, member, usageSample(usageBlock, startedAt, firstChunkAt, Date.now()))
               for (const item of deferred) yield item
               yield chunk
@@ -1191,6 +1388,8 @@ class KeyPoolAdapter {
 export function apply(ctx, rawConfig = {}) {
   const config = resolveConfig(rawConfig)
   const state = readState(config.statePath)
+  /** 强制落盘的入口；createStateWriter 建好之后才有值。 */
+  let pluginFlush = () => {}
 
   /** 路由 → 该池的注册句柄（registerAdapter 返回的可调用 disposer）。 */
   const handles = new Map()
@@ -1232,10 +1431,45 @@ export function apply(ctx, rawConfig = {}) {
 
   let pools = seedPools()
 
+  /**
+   * 一次性纠正历史账本：旧版本把上游给的恢复时刻按「默认值两倍」截短过，
+   * 盘上留着的是截短后的 `blockedUntil`。这里按账本里存的原始错误文案重新解析
+   * 上游时刻，只往长了补（绝不缩短 —— 缩短等于提前放回，就是那个 402 循环）。
+   *
+   * 为什么必须在读盘后立刻做：这些成员到点放回轮转，上游照样 402，白撞一轮。
+   * 只改内存不改写法：真正落盘由 persist() 负责，一次性同步完就不再动。
+   */
+  function repairTruncatedCooldowns() {
+    const now = Date.now()
+    const kinds = new Set(['weekly', 'window', 'quota', 'rateLimit', 'auth'])
+    let repaired = 0
+    for (const entry of Object.values(state.groups)) {
+      if (entry === null || typeof entry !== 'object') continue
+      if (!kinds.has(entry.kind)) continue
+      const until = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
+      // 只处理「还在冷却中」的账本：已经到期的交给半开探测去判断。
+      if (until <= now) continue
+      const resetAt = resetAtFromMessage(entry.message)
+      if (resetAt === undefined || resetAt <= now) continue
+      const wanted = Math.min(resetAt + 60_000, now + MAX_TRUSTED_RESET_MS)
+      if (wanted > until) {
+        entry.blockedUntil = wanted
+        repaired += 1
+      }
+    }
+    return repaired
+  }
+  repairTruncatedCooldowns()
+
+  // 写盘：定义类变更（号池、成员、冷却）立刻落盘；纯统计类变更走一秒合并。
+  const writeState = createStateWriter(config.statePath, state)
+  // 给外部（测试、退出钩子）一个强制落盘的入口。
+  pluginFlush = () => writeState.flush()
+
   function persist() {
     state.pools = {}
     pools.forEach((pool, index) => { state.pools[pool.route] = poolRecord(pool, index) })
-    writeState(config.statePath, state)
+    writeState(true)
   }
   persist()
 
@@ -1282,7 +1516,9 @@ export function apply(ctx, rawConfig = {}) {
    * 有了游标之后，每次派工把「轮到的那个成员」转成新的第 1 位，其余成员按原顺序
    * 跟在后面兜底。这样负载会平均落到每一条还活着的线上。
    *
-   * 游标只活在内存里：进程重启从 0 开始，没关系 —— 它只是个起点，不是状态。
+   * 游标落盘（state.cursors）：以前它只活在内存里，每次重启 DS Bot 所有池的轮转
+   * 位置都归零，第一条线连吃头几发。现在跟着状态文件走，重启接着上次的位置。
+   * 只在内存里先改、由统一写盘节流器合并落盘 —— 推进游标不该触发一次同步磁盘写。
    */
   const rotationCursor = new Map()
 
@@ -1290,13 +1526,27 @@ export function apply(ctx, rawConfig = {}) {
     return pool.rotation !== false
   }
 
+  /** 启动时把落盘的游标读回内存；坏值一律归零。 */
+  function loadCursors() {
+    for (const [route, value] of Object.entries(state.cursors ?? {})) {
+      const raw = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0
+      if (raw > 0) rotationCursor.set(route, raw)
+    }
+  }
+  loadCursors()
+
   /** 取出游标并按池成员数取模，防止成员增删后越界。 */
   function takeCursor(pool, size) {
     if (size <= 0) return 0
     const key = pool.route
     const raw = rotationCursor.get(key) ?? 0
     const cursor = ((raw % size) + size) % size
-    rotationCursor.set(key, (cursor + 1) % size)
+    const next = (cursor + 1) % size
+    rotationCursor.set(key, next)
+    // 跟着状态一起落盘（合并写入，不阻塞事件循环）。
+    state.cursors = state.cursors ?? {}
+    state.cursors[key] = next
+    writeState()
     return cursor
   }
 
@@ -1588,6 +1838,11 @@ export function apply(ctx, rawConfig = {}) {
   const sampleLog = new Map()
   // 当前在飞的请求数：并发时挑最闲的那条线（LiteLLM 的 least-busy）。
   const inflight = new Map()
+  /**
+   * 会话粘性：key = 池路由\u0000sessionId，值是最近落到的成员标签和时间。
+   * 只活在内存 —— 重启后重新观察即可，错了也只是第一轮不粘。
+   */
+  const sticky = new Map()
 
   /** 取一个成员最近一分钟的成败计数。 */
   function recentSamples(pool, member) {
@@ -1605,6 +1860,9 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   const plugin = {
+    /** 这两个开关给 streamFor 用（类方法拿不到模块里的 config）。 */
+    stickyOn: config.stickyEnabled !== false,
+    halfOpenOn: config.halfOpenEnabled !== false,
     /** 从内部路由表里取某个成员 provider 的适配器实例。 */
     innerFor(provider) {
       try {
@@ -1685,6 +1943,32 @@ export function apply(ctx, rawConfig = {}) {
       const relation = this.effortRelation(member, effort)
       return relation === 'supported' || relation === 'capacity-unknown'
     },
+    /** 这个会话上次落在哪条成员线上（没有就 undefined）。 */
+    stickyMember(pool, sessionId) {
+      const hit = sticky.get(`${pool.route}\u0000${sessionId}`)
+      if (hit === undefined) return undefined
+      if (Date.now() - hit.at > STICKY_TTL_MS) {
+        sticky.delete(`${pool.route}\u0000${sessionId}`)
+        return undefined
+      }
+      return hit.label
+    },
+    /** 记下这次会话落在了谁身上；成功后调用。 */
+    pinSticky(pool, sessionId, label) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      if (sticky.size >= STICKY_MAX_ENTRIES) {
+        // 表满了先清掉已经过期的；还满就丢掉最早那条（Map 保序，第一条最老）。
+        const now = Date.now()
+        for (const [key, value] of sticky) {
+          if (now - value.at > STICKY_TTL_MS) sticky.delete(key)
+        }
+        if (sticky.size >= STICKY_MAX_ENTRIES) {
+          const oldest = sticky.keys().next()
+          if (!oldest.done) sticky.delete(oldest.value)
+        }
+      }
+      sticky.set(`${pool.route}\u0000${sessionId}`, { label, at: Date.now() })
+    },
     /**
      * 池对外那一个模型号的元信息：上下文窗口取最小、输入类型取交集、推理档位取并集。
      * 拿不准就不宣称 —— 上层以为能发图片/能选 high，结果打给一个不支持的成员，
@@ -1745,11 +2029,39 @@ export function apply(ctx, rawConfig = {}) {
       void signal
       return info
     },
-    cooling(pool, member) {
-      if (!config.skipCoolingMembers) return false
+    /**
+     * 这条线现在还能不能派。三种状态：
+     *
+     *  - `ready`    —— 不在冷却里，正常参与轮转。
+     *  - `blocked`  —— 冷却期内，硬挡，谁都不能碰。
+     *  - `half-open`—— 冷却刚到期、但这条线此前被撞回来过（probeFails > 0）。
+     *    上游额度很可能还没回来，直接满额放回轮转就会再烧一次机会。这时它是
+     *    「备胎里的备胎」：只要池里还有任何别的可用成员，就先跳过它；只有全池
+     *    只剩它一个时才放行。放行这次成功就清零 probeFails，失败则按 2 的幂续冷。
+     *
+     * 这一条正是 LiteLLM 的 cooldown 恢复带验证、one-api 的 channel 健康检查
+     * 在做的事：别让"刚解封"等于"立刻挨打"。
+     */
+    memberState(pool, member) {
       const entry = state.groups[groupKeyOf(pool, member)]
-      if (entry === undefined) return false
-      return typeof entry.blockedUntil === 'number' && entry.blockedUntil > Date.now()
+      if (entry === undefined) return 'ready'
+      const until = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
+      const now = Date.now()
+      if (until > now) return config.skipCoolingMembers ? 'blocked' : 'ready'
+      if (!plugin.halfOpenOn) return 'ready'
+      const fails = typeof entry.probeFails === 'number' ? entry.probeFails : 0
+      // 冷却到期且此前半开失败过：先当半开。
+      if (until > 0 && fails > 0) return 'half-open'
+      return 'ready'
+    },
+    /** 只需要"能不能现在就派"时用这个；半开不算能派。 */
+    cooling(pool, member) {
+      const status = plugin.memberState(pool, member)
+      return status === 'blocked' || status === 'half-open'
+    },
+    /** 这条线此刻是不是半开（冷却到期但此前被撞回来过）。给界面用。 */
+    halfOpen(pool, member) {
+      return plugin.memberState(pool, member) === 'half-open'
     },
     /**
      * 一分钟错误率：最近 60 秒内这条线的失败占比超过阈值就不派它。
@@ -1827,12 +2139,20 @@ export function apply(ctx, rawConfig = {}) {
       const now = Date.now()
       let ms = config.cooldown[kind] ?? config.cooldown.other
       // 额度类失败优先信上游自己给的恢复时刻：中转站常在 402/429 里写 reset_at，
-      // 到点就放回来，比猜"5 小时/7 天"精确。只接受未来的时刻，且不超过该类
-      // 冷却的两倍封顶，避免一个离谱的值把成员钉死。
+      // 到点就放回来，比猜"5 小时/7 天"精确。
+      //
+      // 这里**不再按「默认值的两倍」封顶**。以前那样做的后果是实测出来的：
+      //   open-design  上游说 reset_at 12-08 16:38（约 25 小时后），被封到 3.4 小时；
+      //   foooolare    上游说 12-09 11:15（约 44 小时后），被封到 10 小时；
+      //   doubao       上游说 12-10 23:59（月额度），被封到 9.6 小时。
+      // 三条全是「到点放回轮转 → 上游照样 402/429 → 再进冷却」，白撞一轮还把
+      // 一次真请求烧在这条线上。上游既然写了恢复时刻，就按它等；封顶只防荒谬值，
+      // 用 MAX_TRUSTED_RESET_MS（90 天）兜底，并且绝不低于这次本该算出的 ms。
       if (kind === 'weekly' || kind === 'window' || kind === 'quota' || kind === 'rateLimit' || kind === 'auth') {
         const resetAt = resetAtFromMessage(failure?.message)
         if (resetAt !== undefined && resetAt > now) {
-          ms = Math.min(resetAt - now + 60_000, Math.max(ms, config.cooldown[kind] ?? 0) * 2)
+          const fromUpstream = Math.min(resetAt - now + 60_000, MAX_TRUSTED_RESET_MS)
+          ms = Math.max(ms, fromUpstream)
         }
       }
       // 上游给了 Retry-After 就尊重它，同样不超两倍封顶。
@@ -1850,7 +2170,6 @@ export function apply(ctx, rawConfig = {}) {
       const previousUntil = typeof previous.blockedUntil === 'number' && previous.blockedUntil > now
         ? previous.blockedUntil
         : 0
-      const keepPrevious = previousUntil > now + ms
       // 统计必须原样带过来。以前这里重建记录时只保留失败字段，导致「攒了九千次
       // 成功、统计里还是 requests=1」这种假数字 —— 统计和冷却账本同住一条记录，
       // 谁重建这条记录，谁就得负责把统计搬过去。
@@ -1858,15 +2177,33 @@ export function apply(ctx, rawConfig = {}) {
       stats.fail += 1
       stats.today.fail += 1
       stats.causes[kind] = (stats.causes[kind] ?? 0) + 1
+
+      // 半开探测的失败计数：只有「已经解封后又被撞回来」才算连续探失败，下限翻倍。
+      // 判据是「之前那条冷却已经到期了」（到期的冷却意味着它已经进过半开状态），
+      // 那么这次失败就是半开探测失败 → probeFails + 1，续冷按 2 的幂拉长。
+      // 冷却期内又来一次失败（比如探测手动点了、或者并发的另一条请求撞上）不算，
+      // 否则一个本来就要等一天的号会被几次并发撞成几何级数。
+      const hadExpired = typeof previous.blockedUntil === 'number' && previous.blockedUntil <= now && previous.blockedUntil > 0
+      const previousProbeFails = typeof previous.probeFails === 'number' && previous.probeFails > 0 ? previous.probeFails : 0
+      const probeFails = hadExpired ? Math.min(previousProbeFails + 1, 10) : previousProbeFails
+      let effectiveMs = ms
+      if (probeFails > 0) {
+        // 第 1 次半开失败不多罚（ms 本身已经是这类失败的默认时长），从第 2 次起翻倍。
+        const factor = Math.pow(2, Math.max(0, probeFails - 1))
+        effectiveMs = Math.min(ms * factor, Math.max(ms, HALF_OPEN_MAX_BACKOFF_MS))
+      }
+      const keepPrevious = previousUntil > now + effectiveMs
       state.groups[group] = keepPrevious
         ? {
             ...previous,
             failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
             lastFailureAt: now,
+            // 半开失败计数要跟着一起搬，否则一直在"第 1 次"，退避永远不生效。
+            ...(probeFails > 0 ? { probeFails } : {}),
             stats,
           }
         : {
-            blockedUntil: now + ms,
+            blockedUntil: now + effectiveMs,
             kind,
             code: typeof failure?.code === 'string' ? failure.code : 'UNKNOWN',
             message: scrubSecrets(failure?.message).slice(0, 400),
@@ -1875,13 +2212,15 @@ export function apply(ctx, rawConfig = {}) {
             failCount: (typeof previous.failCount === 'number' ? previous.failCount : 0) + 1,
             okCount: typeof previous.okCount === 'number' ? previous.okCount : 0,
             lastFailureAt: now,
+            // 半开探测失败次数：冷却到期后被撞回来的次数。成功一次就清零。
+            ...(probeFails > 0 ? { probeFails } : {}),
             ...(typeof previous.lastOkAt === 'number' ? { lastOkAt: previous.lastOkAt } : {}),
             stats,
           }
-      writeState(config.statePath, state)
+      writeState(true)
       // 保留原冷却时，返回的必须是「实际上还会被挡多久」，否则界面会按这次
       // 短失败显示一个 30 秒的倒计时，跟真实的恢复时刻对不上。
-      return keepPrevious ? previousUntil - now : ms
+      return keepPrevious ? previousUntil - now : effectiveMs
     },
     /**
      * 一次成功：清掉冷却，保留最后一次失败的痕迹便于排查。
@@ -1914,8 +2253,14 @@ export function apply(ctx, rawConfig = {}) {
       for (const key of ['kind', 'code', 'message', 'lastFailureAt', 'label', 'pool']) {
         if (previous[key] !== undefined) entry[key] = previous[key]
       }
+      // 真恢复（没在保额度冷却）时把半开失败计数清零：下一次再被撞回来，从第 1 次
+      // 重新计退避，不能让一条线一辈子背着历史包袱。保额度冷却时计数保留——它还没
+      // 被真正放回轮转，谈不上"恢复"。
+      if (!keepBlock && typeof previous.probeFails === 'number') entry.probeFails = 0
       state.groups[group] = entry
-      if (wasBlocked || keepBlock) writeState(config.statePath, state)
+      // 冷却账本变动必须立刻落盘：一位已失效的成员被错误放回调度，代价是一整轮
+      // 正式请求白撞。这次写入不参与统计类的合并节流。
+      if (wasBlocked || keepBlock) writeState(true)
     },
     /**
      * 记一次请求的用量：token、缓存命中、首字延迟、生成速度。
@@ -1952,7 +2297,9 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (num(sample.firstChunkMs) > 0) stats.firstChunkMs = num(sample.firstChunkMs)
       state.groups[group] = { ...previous, stats }
-      writeState(config.statePath, state)
+      // 纯统计：走合并写入。模型每答完一次就同步写一次盘，会在事件循环上堆磁盘
+      // 等待，并发一上来就是肉眼可见的顿；这里合并成一秒一次。
+      writeState()
     },
     /**
      * 手动检测一个成员「现在到底通不通」，并且**验证思考档位是不是真的生效**。
@@ -2106,7 +2453,7 @@ export function apply(ctx, rawConfig = {}) {
       const pool = poolOf(route)
       if (pool === undefined) return []
       const now = Date.now()
-      return pool.members.map((member) => {
+      return pool.members.map((member, index) => {
         const group = groupKeyOf(pool, member)
         const entry = state.groups[group] ?? {}
         const until = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
@@ -2118,12 +2465,18 @@ export function apply(ctx, rawConfig = {}) {
           model: member.model,
           enabled: member.enabled !== false,
           keyGroup: member.keyGroup,
+          // 优先级：1 最优先，数值越小越先被派。它就是成员在池里的位置 + 1 ——
+          // 改数字等于重排数组，不需要另存一份「优先级」字段，也就不会出现
+          // 「数字说第 2、实际排在第 5」这种两处打架的情况。
+          priority: index + 1,
           // 轮转份数：1 = 正常，0.5 = 两轮才轮到一次，2 = 每轮抢两格。
+          // 只在「轮流分流」模式下生效；「按优先级」模式看 priority。
           weight: Number.isFinite(member.weight) && member.weight > 0 ? member.weight : 1,
           // available=false：这个服务商已经从 DSH 里删掉了，池子里还留着它。
           available,
           cooling: coolingNow,
-          ready: available && !coolingNow && member.enabled !== false,
+          // ready 说的是"现在就会被派"：还在冷却、或者半开让着别人，都不算 ready。
+          ready: available && member.enabled !== false && plugin.memberState(pool, member) === 'ready',
           failCount: typeof entry.failCount === 'number' ? entry.failCount : 0,
           okCount: typeof entry.okCount === 'number' ? entry.okCount : 0,
         }
@@ -2131,6 +2484,10 @@ export function apply(ctx, rawConfig = {}) {
           row.coolingUntil = new Date(until).toISOString()
           row.coolingSecondsLeft = Math.max(0, Math.ceil((until - now) / 1000))
         }
+        // 半开：冷却刚到期、但这条线此前被撞回来过。它随时能被派，但只要有别的
+        // 可用成员就先让着别人。界面要如实显示，否则用户会以为"已经好了"。
+        row.halfOpen = plugin.memberState(pool, member) === 'half-open'
+        if (typeof entry.probeFails === 'number' && entry.probeFails > 0) row.probeFails = entry.probeFails
         if (typeof entry.kind === 'string') row.lastKind = entry.kind
         if (typeof entry.code === 'string') row.lastCode = entry.code
         if (typeof entry.message === 'string' && entry.message.length > 0) row.lastMessage = scrubSecrets(entry.message)
@@ -2300,12 +2657,15 @@ export function apply(ctx, rawConfig = {}) {
           delete entry.kind
           delete entry.code
           delete entry.message
+          // 半开计数也要一起清。否则用户点了「清冷却」，界面从"冷却"变成"待观察"，
+          // 看着像没生效 —— 它仍然排在别人后面不让派。用户点这一下就是要它立刻回来。
+          delete entry.probeFails
           if (Object.keys(entry).length === 0) delete state.groups[group]
           else state.groups[group] = entry
           cleared.push(pool.route === route ? member.label : `${pool.route}/${member.label}`)
         }
       }
-      writeState(config.statePath, state)
+      writeState(true)
       return cleared
     },
   }
@@ -2489,6 +2849,7 @@ export function apply(ctx, rawConfig = {}) {
       if (pool === undefined) throw new Error(`没有号池 "${route}"`)
       pool.rotation = on !== false
       rotationCursor.delete(route)
+      if (state.cursors !== undefined) delete state.cursors[route]
       persist()
       return { route, rotation: pool.rotation }
     },
@@ -2604,6 +2965,48 @@ export function apply(ctx, rawConfig = {}) {
       }
       persist()
       return { route, label, reasoningEffort: member.reasoningEffort ?? null }
+    },
+    /**
+     * 设定某个成员的优先级：1 最优先，数值越小越先被派。
+     *
+     * 优先级不单独存字段，它就是成员在池里的位置 —— 这里直接把成员挪到目标位置，
+     * 于是「改数字」和「拖动排序」落到同一件事上，界面怎么排、调度就怎么试，不会
+     * 出现两套顺序对不上的情况。
+     *
+     * 越界一律夹到 [1, 成员数]：用户手动输入 99 时不该报错，挪到末尾就行。
+     */
+    setMemberPriority(route, label, priority) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const from = pool.members.findIndex(item => item.label === label)
+      if (from < 0) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const raw = typeof priority === 'number' ? priority : Number(priority)
+      if (!Number.isFinite(raw)) throw new Error(`优先级必须是数字，收到的是 ${String(priority)}`)
+      const to = Math.min(pool.members.length - 1, Math.max(0, Math.trunc(raw) - 1))
+      if (to !== from) {
+        const [moved] = pool.members.splice(from, 1)
+        pool.members.splice(to, 0, moved)
+        persist()
+      }
+      return { route, label, priority: to + 1 }
+    },
+    /**
+     * 给某个成员设轮转权重：一次完整轮转里它被排到第一位的份数。
+     *
+     * 只在「轮流分流」（rotation=true）下生效。「按优先级」模式下调度只看位置，
+     * 权重留着不删 —— 用户切回分流时原来的配比还在。
+     */
+    setMemberWeight(route, label, weight) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const member = pool.members.find(item => item.label === label)
+      if (member === undefined) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const raw = typeof weight === 'number' ? weight : Number(weight)
+      if (!Number.isFinite(raw) || raw <= 0) throw new Error(`权重必须是大于 0 的数字，收到的是 ${String(weight)}`)
+      const clean = Math.min(10, Math.max(0.1, Math.round(raw * 100) / 100))
+      member.weight = clean
+      persist()
+      return { route, label, weight: clean }
     },
     /** 把服务商已经被删掉的成员一次性清出去。 */
     pruneDead(route) {
@@ -3123,6 +3526,15 @@ export function apply(ctx, rawConfig = {}) {
         case '/api/member/reasoning':
           sendJson(res, 200, { ok: true, result: ops.setMemberReasoning(String(body.route ?? ''), String(body.label ?? ''), body.reasoningEffort) })
           return
+        case '/api/member/weight':
+          sendJson(res, 200, { ok: true, result: ops.setMemberWeight(String(body.route ?? ''), String(body.label ?? ''), body.weight) })
+          return
+        case '/api/member/priority':
+          sendJson(res, 200, { ok: true, result: ops.setMemberPriority(String(body.route ?? ''), String(body.label ?? ''), body.priority) })
+          return
+        case '/api/pool/rotation':
+          sendJson(res, 200, { ok: true, result: ops.setRotation(String(body.route ?? ''), body.rotation === true) })
+          return
         case '/api/member/probe': {
           const route = String(body.route ?? '')
           const label = String(body.label ?? '')
@@ -3340,6 +3752,11 @@ export function apply(ctx, rawConfig = {}) {
           },
           reasoningLabel: { type: 'string', description: '要改思考档位的成员标签（配合 reasoningEffort）' },
           reasoningEffort: { type: 'string', description: '这个成员的默认思考档位（如 off/low/medium/high）；空串表示清掉，跟随服务商默认' },
+          reasoningLabel: { type: 'string', description: '要改哪个成员的默认档位（配合 reasoningEffort）' },
+          weightLabel: { type: 'string', description: '要改哪个成员的轮转权重（配合 weight）' },
+          weight: { type: 'number', description: '轮转权重：一次完整轮转里当头几次。默认 1；额度小的线 0.5，主力 2。范围 0.1~10' },
+          priorityLabel: { type: 'string', description: '要改哪个成员的优先级（配合 priority）' },
+          priority: { type: 'number', description: '优先级：1 最优先，数字越小越先派给它。改成 N 等于把这个成员挪到第 N 位；超出范围夹到两端' },
           delete: { type: 'boolean', description: 'true = 删掉这个号池（至少要留一个）' },
           pruneDead: { type: 'boolean', description: 'true = 把指向"已经被删掉的服务商"的成员一次清出去' },
         },
@@ -3383,6 +3800,14 @@ export function apply(ctx, rawConfig = {}) {
           ops.setMemberReasoning(pool.route, args.reasoningLabel, args.reasoningEffort)
           changes.push('reasoningEffort')
         }
+        if (typeof args?.weightLabel === 'string' && args.weightLabel.length > 0 && typeof args?.weight === 'number') {
+          ops.setMemberWeight(pool.route, args.weightLabel, args.weight)
+          changes.push('weight')
+        }
+        if (typeof args?.priorityLabel === 'string' && args.priorityLabel.length > 0 && args?.priority !== undefined) {
+          ops.setMemberPriority(pool.route, args.priorityLabel, args.priority)
+          changes.push('priority')
+        }
         if (Array.isArray(args?.members) && args.members.length > 0) {
           ops.replaceMembers(pool.route, args.members)
           changes.push('members')
@@ -3401,6 +3826,9 @@ export function apply(ctx, rawConfig = {}) {
   } else {
     toolsPatch(ctx)
   }
+
+  // 给外部一个强制落盘的入口：测试要立刻读回状态文件时用，退出钩子也走同一个。
+  plugin.flush = () => pluginFlush()
 
   // 返回内部句柄，供离线测试直接驱动探针等不经过 HTTP 的方法；线上不依赖它。
   return plugin

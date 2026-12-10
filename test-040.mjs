@@ -73,15 +73,27 @@ function mount(config, inners) {
     tools: { register() {} },
   }
   const statePath = join(tmp, `state-${Math.random().toString(36).slice(2)}.json`)
-  apply(ctx, { panelEnabled: false, statePath, ...config })
+  const plugin = apply(ctx, { panelEnabled: false, statePath, ...config })
+  lastPlugin = plugin
   const groups = () => {
     try { return JSON.parse(readFileSync(statePath, 'utf8')).groups ?? {} } catch { return {} }
   }
-  return { registered, groups, statePath }
+  return { registered, groups, statePath, plugin }
 }
 
 const collect = async it => { const out = []; for await (const c of it) out.push(c); return out }
-const tap = async () => new Promise(resolve => setTimeout(resolve, 40))
+/**
+ * 让出事件循环后**强制落盘**再读。
+ *
+ * 统计写入现在是合并的（一秒一次），纯粹的文件读取会读不到刚记上的那几笔。
+ * 这不是测试放宽，而是这一版要验证的正是"合并写盘之后数据还在"。所以这里
+ * 先 flush 再读，等价于用户在进程退出时的真实路径。
+ */
+let lastPlugin
+const tap = async () => {
+  await new Promise(resolve => setTimeout(resolve, 40))
+  lastPlugin?.flush?.()
+}
 
 // ---- 1. 统计跨请求累加，不被成功/失败路径重建掉 ----
 {

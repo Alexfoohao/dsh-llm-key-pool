@@ -2,7 +2,7 @@
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
 import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -331,7 +331,7 @@ async function mountPlugin(config, inners, extra = {}) {
   check('错误信息非空', typeof chunks.at(-1).reason.failure.message === 'string' && chunks.at(-1).reason.failure.message.length > 0)
 }
 
-// 3e. 冷却状态落盘（v2），重新装载后还记得
+// 3e. 冷却状态落盘（v3），重新装载后还记得
 {
   const statePath = join(tmp, 'persist.json')
   const config = { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }], statePath }
@@ -339,7 +339,7 @@ async function mountPlugin(config, inners, extra = {}) {
   const first = await mountPlugin(config, inners)
   await collect(first.registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
   const raw = JSON.parse(readFileSync(statePath, 'utf8'))
-  eq('状态文件版本是 2', raw.version, 2)
+  eq('状态文件版本是 4', raw.version, 4)
   check('状态文件写了号池定义', raw.pools?.pool?.members?.length === 2)
   const groupKey = Object.keys(raw.groups)[0]
   check('冷却按号池命名空间记账', groupKey === 'pool\u0000a', `key=${JSON.stringify(groupKey)}`)
@@ -347,6 +347,68 @@ async function mountPlugin(config, inners, extra = {}) {
 
   const second = await mountPlugin(config, inners)
   eq('重新装载后仍然直接用 B', textOf(await collect(second.registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))), 'B')
+}
+
+// 3e-2. v2 老状态文件能平滑升到 v4：号池定义和冷却账本一个不丢，游标补空对象，
+// 老状态里的 rotation:true（当时是默认值，不是用户选的）翻成按优先级
+{
+  const statePath = join(tmp, `migrate-${Math.random().toString(36).slice(2)}.json`)
+  writeFileSync(statePath, JSON.stringify({
+    version: 2,
+    pools: {
+      pool: {
+        route: 'pool', displayName: '老池子', model: 'm', rotation: true, order: 0,
+        members: [{ label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true }],
+      },
+    },
+    groups: { 'pool\u0000a': { kind: 'quota', blockedUntil: Date.now() + 60_000 } },
+  }), 'utf8')
+  const { registered, plugin, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  eq('迁移后池路由照常注册', registered.size, 1)
+  eq('老冷却账本被保留', plugin.memberState(plugin.pool('pool'), plugin.pool('pool').members[0]), 'blocked')
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+  eq('迁移后版本抬到 4', raw.version, 4)
+  check('游标对象补出来了', raw.cursors !== null && typeof raw.cursors === 'object')
+  eq('老状态的默认轮转翻成按优先级', plugin.pool('pool').rotation, false)
+  dispose()
+}
+
+// 3e-3. 旧版本截短过的冷却，读盘时要按上游原始文案补回来（只往长了补）
+// 实测：盘上 open-design 记着 3.4 小时后恢复，可它的错误文案里写着 reset_at 在
+// 25 小时后。旧代码按"默认值两倍"截过，到点放回去上游照样 402。这条钉住读盘
+// 时的一次性纠正：上游还没到点，就按上游等。
+{
+  const statePath = join(tmp, `repair-${Math.random().toString(36).slice(2)}.json`)
+  const shortUntil = Date.now() + 3 * 3600 * 1000
+  const upstreamReset = new Date(Date.now() + 25 * 3600 * 1000).toISOString()
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {
+      pool: {
+        route: 'pool', displayName: '池子', model: 'm', rotation: true, order: 0,
+        members: [{ label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true }],
+      },
+    },
+    groups: {
+      'pool\u0000a': {
+        kind: 'quota',
+        blockedUntil: shortUntil,
+        message: `402: {"code":"insufficient_balance","details":{"reset_at":"${upstreamReset}"}}`,
+      },
+    },
+    cursors: {},
+  }), 'utf8')
+  const { tools, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
+  const hours = member.coolingSecondsLeft / 3600
+  check(`读盘后冷却补到上游时刻（${hours.toFixed(1)} 小时，应 > 24）`, hours > 24, `hours=${hours}`)
+  dispose()
 }
 
 // 3f. 关键：两个号池互不干扰 —— 同一个服务商在 1 号池被冷却，2 号池照常先用它
@@ -487,9 +549,38 @@ async function mountPlugin(config, inners, extra = {}) {
   check(`冷却时长跟上游时刻走（现在 ${hours.toFixed(1)} 小时，应小于 12）`, hours < 12, `hours=${hours}`)
 }
 
-// 3l. reset 能按池清，不会连累别的池
+// 3k-2. 上游给的恢复时刻不能被「默认值两倍」截短
+// 实测过的真实案例：open-design 上游写 reset_at 约 25 小时后回来，doubao 月额度写
+// 12-10 回来；旧代码把它们封到 3.4 小时 / 9.6 小时，到点放回轮转上游照样 402，
+// 白撞一轮。这条钉住「上游说的时刻就是时刻」。
 {
+  const farOut = new Date(Date.now() + 40 * 3600 * 1000).toISOString()
   const { registered, tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', `{"code":"insufficient_balance","details":{"reset_at":"${farOut}"}}`) },
+  )
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
+  eq('仍按上游时刻冷却', member.cooling, true)
+  const hours = member.coolingSecondsLeft / 3600
+  check(`上游说 40 小时就等 40 小时（现在 ${hours.toFixed(1)} 小时，应 > 39）`, hours > 39, `hours=${hours}`)
+}
+
+// 3k-3. 荒谬的恢复时刻要封顶，不能把成员永久钉死
+{
+  const absurd = new Date(Date.now() + 400 * 24 * 3600 * 1000).toISOString()
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', `{"details":{"reset_at":"${absurd}"}}`) },
+  )
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
+  const days = member.coolingSecondsLeft / 86400
+  check(`离谱时刻封顶到 90 天内（现在 ${days.toFixed(1)} 天）`, days <= 90.1, `days=${days}`)
+}
+
+// 3l. reset 能按池清，不会连累别的池
+{  const { registered, tools } = await mountPlugin(
     {
       route: 'pool',
       members: [{ provider: 'a', model: 'm' }],
@@ -1718,6 +1809,8 @@ function effortInner(script, efforts, defaultEffort) {
   const { registered, plugin, dispose } = await mountPlugin(
     {
       route: 'pool',
+      // 轮转现在是可选项（默认按优先级），测轮转就得显式打开。
+      rotation: true,
       members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }],
     },
     { a: tick('a'), b: tick('b'), c: tick('c') },
@@ -1764,6 +1857,8 @@ function effortInner(script, efforts, defaultEffort) {
   const { registered, dispose } = await mountPlugin(
     {
       route: 'pool',
+      // 权重只在轮流分流下有意义，这里显式打开。
+      rotation: true,
       members: [
         { provider: 'small', model: 'm', weight: 0.5 },
         { provider: 'big', model: 'm', weight: 2 },
@@ -1858,12 +1953,43 @@ function effortInner(script, efforts, defaultEffort) {
   dispose()
 }
 
-// 14h. 老配置里没有 rotation 字段 → 读出来是 true，不用改任何现有池就自动轮转
+// 14i. 优先级：1 最优先，默认就是按优先级（不再偷偷轮转）
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, tools } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }] },
+    { a: tick('a'), b: tick('b'), c: tick('c') },
+  )
+  const adapter = registered.get('pool').adapter
+  for (let i = 0; i < 3; i += 1) {
+    await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  eq('默认按优先级：三次都先派 1 号', calls.join(','), 'a,a,a')
+
+  // 把 c 提到第 1 位
+  const edit = tools.find(t => t.name === 'llm_pool_edit')
+  await edit.execute({ pool: 'pool', priorityLabel: 'c', priority: 1 })
+  const status = tools.find(t => t.name === 'llm_pool_status')
+  const order = (await status.execute({ pool: 'pool' })).members.map(m => `${m.priority}:${m.label}`)
+  eq('改优先级等于重排成员位置', order.join(','), '1:c,2:a,3:b')
+
+  // 越界值夹到末尾，不报错
+  await edit.execute({ pool: 'pool', priorityLabel: 'c', priority: 99 })
+  const after = (await status.execute({ pool: 'pool' })).members.map(m => m.label)
+  eq('优先级超出范围夹到末尾', after.join(','), 'a,b,c')
+}
+
+// 14h. 调度方式：默认「按优先级」（成员顺序就是尝试顺序），显式 rotation: true 才是轮流分流
 {
   const legacy = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }] }, 0)
-  eq('老配置默认开轮转', legacy.rotation, true)
-  const off = resolvePool({ route: 'p', rotation: false, members: [{ provider: 'a', model: 'm' }] }, 0)
-  eq('显式关掉才关', off.rotation, false)
+  eq('默认按优先级（不轮转）', legacy.rotation, false)
+  const on = resolvePool({ route: 'p', rotation: true, members: [{ provider: 'a', model: 'm' }] }, 0)
+  eq('显式打开才轮转', on.rotation, true)
 }
 
 // ---------- 15. 重试策略形状（llm/retry 序列化错误的根因） ----------
@@ -2083,6 +2209,325 @@ function assertLegalFailure(failure) {
   check('出口/全冷却时报的是号池自己的原因',
     last.reason.failure.message.includes('没有可用成员') || last.reason.failure.code === 'QUOTA',
     JSON.stringify(last.reason.failure))
+  dispose()
+}
+
+// ---------- 15. 会话粘性 ----------
+// 上游的前缀缓存按「同一份前缀」命中。轮转每次重新排游标，同一段对话隔一轮就换线，
+// 缓存全废。这一组钉住：同一会话尽量落回同一条线，但它一旦不可用就必须让开。
+
+// 15a. 同一 sessionId 连续请求都落在同一条成员线上
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }] },
+    { a: tick('a'), b: tick('b'), c: tick('c') },
+  )
+  const adapter = registered.get('pool').adapter
+  const base = { provider: 'pool', model: 'm', messages: [] }
+  // 第一轮不粘，落在谁身上由轮转决定；后三轮必须跟着第一轮走。
+  await collect(adapter.stream({ ...base, sessionId: 'sess-X' }))
+  const first = calls[0]
+  for (let i = 0; i < 3; i += 1) {
+    await collect(adapter.stream({ ...base, sessionId: 'sess-X' }))
+  }
+  eq('粘性/同一会话四次都落在同一成员', calls.join(','), `${first},${first},${first},${first}`)
+  dispose()
+}
+
+// 15b. 不同会话照常各走各的轮转（粘性不能把整池压成单线）
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      rotation: true,
+      members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }],
+    },
+    { a: tick('a'), b: tick('b'), c: tick('c') },
+  )
+  const adapter = registered.get('pool').adapter
+  const base = { provider: 'pool', model: 'm', messages: [] }
+  for (const sid of ['s1', 's2', 's3']) {
+    await collect(adapter.stream({ ...base, sessionId: sid }))
+  }
+  eq('粘性/三个不同会话仍按轮转分散', calls.join(','), 'a,b,c')
+  dispose()
+}
+
+// 15c. 粘住的那条线冷却了就立刻改派，不让一次坏绑定卡死整个会话
+{
+  let aShouldFail = false
+  const calls = []
+  const aInner = fakeInner(async function* () {
+    calls.push('a')
+    if (aShouldFail) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '余额不足' } } }
+      return
+    }
+    yield { type: 'text-delta', index: 0, text: 'a' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const bInner = fakeInner(async function* () {
+    calls.push('b')
+    yield { type: 'text-delta', index: 0, text: 'b' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', rotation: false, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: aInner, b: bInner },
+  )
+  const adapter = registered.get('pool').adapter
+  const base = { provider: 'pool', model: 'm', messages: [] }
+  eq('粘性/第一轮落在 a', textOf(await collect(adapter.stream({ ...base, sessionId: 's' }))), 'a')
+  aShouldFail = true
+  // 会话粘着 a，但 a 现在会失败：这一轮必须改派到 b（粘性不能压过可用性）。
+  eq('粘性/粘住的成员失败时改派成功', textOf(await collect(adapter.stream({ ...base, sessionId: 's' }))), 'b')
+  eq('粘性/改派后会话跟到 b', textOf(await collect(adapter.stream({ ...base, sessionId: 's' }))), 'b')
+  dispose()
+}
+
+// 15d. 关掉粘性（stickyEnabled:false）就回到纯轮转
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const { registered, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      stickyEnabled: false,
+      rotation: true,
+      members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }],
+    },
+    { a: tick('a'), b: tick('b') },
+  )
+  const adapter = registered.get('pool').adapter
+  const base = { provider: 'pool', model: 'm', messages: [] }
+  for (let i = 0; i < 4; i += 1) await collect(adapter.stream({ ...base, sessionId: 'same' }))
+  eq('粘性/关掉后同一会话照常轮转', calls.join(','), 'a,b,a,b')
+  dispose()
+}
+
+// ---------- 16. 半开探测 ----------
+
+// 16a. 冷却到期但此前被撞回来过：池里还有别的可用线时，先跳过它
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const statePath = join(tmp, `halfopen-${Math.random().toString(36).slice(2)}.json`)
+  // 直接构造一份"a 的冷却刚到期、但已被撞回来 2 次"的状态。
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {},
+    groups: { 'pool\u0000a': { blockedUntil: Date.now() - 1000, kind: 'quota', probeFails: 2 } },
+    cursors: {},
+  }), 'utf8')
+  const { plugin, registered, dispose } = await mountPlugin(
+    { route: 'pool', statePath, rotation: false, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: tick('a'), b: tick('b') },
+  )
+  const adapter = registered.get('pool').adapter
+  const pool = plugin.pool('pool')
+  eq('半开/a 的状态是 half-open', plugin.memberState(pool, pool.members[0]), 'half-open')
+  eq('半开/b 仍是 ready', plugin.memberState(pool, pool.members[1]), 'ready')
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('半开/还有 ready 的线时先跳过它', calls.join(','), 'b')
+  dispose()
+}
+
+// 16b. 全池只剩半开的线时才放行 —— 不能因为"怕挨打"把池子彻底堵死
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const statePath = join(tmp, `halfopen2-${Math.random().toString(36).slice(2)}.json`)
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {},
+    groups: { 'pool\u0000a': { blockedUntil: Date.now() - 1000, kind: 'quota', probeFails: 1 } },
+    cursors: {},
+  }), 'utf8')
+  const { plugin, registered, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    { a: tick('a') },
+  )
+  const pool = plugin.pool('pool')
+  eq('半开/单成员池里它是 half-open', plugin.memberState(pool, pool.members[0]), 'half-open')
+  const text = textOf(await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] })))
+  eq('半开/只剩它时放行并成功', text, 'a')
+  // 成功一次要把半开计数清零，让它真回到 ready。
+  eq('半开/成功后回到 ready', plugin.memberState(pool, pool.members[0]), 'ready')
+  dispose()
+}
+
+// 16c. 半开再失败：续冷时长按 2 的幂翻倍
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const statePath = join(tmp, `halfopen3-${Math.random().toString(36).slice(2)}.json`)
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {},
+    // 已经是第 3 次半开失败：这次的续冷应当是默认的 4 倍（2^(3-1)）。
+    groups: { 'pool\u0000a': { blockedUntil: Date.now() - 1000, kind: 'quota', probeFails: 2 } },
+    cursors: {},
+  }), 'utf8')
+  const { plugin, registered, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        calls.push('a')
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: '余额不足' } } }
+      }),
+      b: tick('b'),
+    },
+  )
+  // 让 a 成为唯一候选被碰到：把 b 停用。
+  plugin.pool('pool').members[1].enabled = false
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+  const entry = raw.groups['pool\u0000a']
+  check('半开/失败计数涨到 3', entry.probeFails === 3, `probeFails=${entry.probeFails}`)
+  // quota 默认 5 小时；第 3 次失败 → 2^2 = 4 倍，但被 6 小时上限压住。
+  const blockedMs = entry.blockedUntil - Date.now()
+  check('半开/续冷按幂次拉长（≥5 小时）', blockedMs > 5 * 3600 * 1000, `blockedMs=${blockedMs}`)
+  check('半开/续冷不超 6 小时上限', blockedMs <= 6 * 3600 * 1000 + 5000, `blockedMs=${blockedMs}`)
+  dispose()
+}
+
+// 16d. 关掉半开（halfOpenEnabled:false）就回到旧行为：到点立刻满额放回
+{
+  const calls = []
+  const tick = (name) => fakeInner(async function* () {
+    calls.push(name)
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const statePath = join(tmp, `halfopen4-${Math.random().toString(36).slice(2)}.json`)
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {},
+    groups: { 'pool\u0000a': { blockedUntil: Date.now() - 1000, kind: 'quota', probeFails: 2 } },
+    cursors: {},
+  }), 'utf8')
+  const { plugin, registered, dispose } = await mountPlugin(
+    {
+      route: 'pool',
+      statePath,
+      rotation: false,
+      halfOpenEnabled: false,
+      members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }],
+    },
+    { a: tick('a'), b: tick('b') },
+  )
+  const pool = plugin.pool('pool')
+  eq('半开/关掉后 a 直接是 ready', plugin.memberState(pool, pool.members[0]), 'ready')
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  eq('半开/关掉后照旧先派第 1 位', calls.join(','), 'a')
+  dispose()
+}
+
+// 16e. 界面上点「清冷却」必须把成员真的放回轮转：半开计数也要一起清，
+//      否则用户从"冷却"变成"待观察"，看着像没生效。
+{
+  const tick = (name) => fakeInner(async function* () {
+    yield { type: 'text-delta', index: 0, text: name }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const statePath = join(tmp, `halfopen5-${Math.random().toString(36).slice(2)}.json`)
+  writeFileSync(statePath, JSON.stringify({
+    version: 3,
+    pools: {},
+    groups: { 'pool\u0000a': { blockedUntil: Date.now() - 1000, kind: 'quota', probeFails: 3 } },
+    cursors: {},
+  }), 'utf8')
+  const { plugin, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: tick('a'), b: tick('b') },
+  )
+  const pool = plugin.pool('pool')
+  eq('清冷却/清之前是 half-open', plugin.memberState(pool, pool.members[0]), 'half-open')
+  const cleared = plugin.reset('pool')
+  check('清冷却/返回被清的成员', cleared.includes('a'), JSON.stringify(cleared))
+  eq('清冷却/清之后回到 ready', plugin.memberState(pool, pool.members[0]), 'ready')
+  dispose()
+}
+
+// ---------- 17. 游标落盘 ----------
+
+// 17a. 重启后轮转位置接着上次，不归零
+{
+  const statePath = join(tmp, `cursor-${Math.random().toString(36).slice(2)}.json`)
+  const config = {
+    route: 'pool',
+    statePath,
+    // 游标只属于「轮流分流」，测它就得显式打开。
+    rotation: true,
+    members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, { provider: 'c', model: 'm' }],
+  }
+  const tick = () => fakeInner(async function* () {
+    yield { type: 'text-delta', index: 0, text: 'x' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+  const first = await mountPlugin(config, { a: tick(), b: tick(), c: tick() })
+  // 派两次工，游标推到 2（下一条该从 c 起）。
+  for (let i = 0; i < 2; i += 1) {
+    await collect(first.registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  }
+  first.plugin.flush()
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+  eq('游标/写进了状态文件', raw.cursors?.pool, 2)
+
+  const second = await mountPlugin(config, { a: tick(), b: tick(), c: tick() })
+  const pool = second.plugin.pool('pool')
+  eq('游标/重启后从上次的位置接着派', second.plugin.orderedMembers(pool, pool.model).map(m => m.label)[0], 'c')
+  first.dispose()
+  second.dispose()
+}
+
+// 17b. 合并写盘之后 flush 能立刻读回当前状态
+{
+  const statePath = join(tmp, `debounce-${Math.random().toString(36).slice(2)}.json`)
+  const { plugin, registered, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    {
+      a: fakeInner(async function* () {
+        yield { type: 'text-delta', index: 0, text: 'a' }
+        yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }),
+    },
+  )
+  await collect(registered.get('pool').adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  // 统计写入是合并的：此刻文件里可能还没有这一笔。
+  plugin.flush()
+  const raw = JSON.parse(readFileSync(statePath, 'utf8'))
+  eq('写盘/flush 后用量统计读得回来', raw.groups['pool\u0000a']?.stats?.requests, 1)
+  eq('写盘/flush 后输入 token 读得回来', raw.groups['pool\u0000a']?.stats?.input, 10)
   dispose()
 }
 

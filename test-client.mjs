@@ -186,6 +186,12 @@ const state = {
           label: 'linerouter', provider: 'linerouter', model: 'deepseek-v4.1-flash',
           enabled: true, available: false, cooling: false, ready: false, okCount: 0, failCount: 0,
         },
+        // 半开：冷却到期但此前被撞回来过 2 次。界面要如实显示"待观察"，不能报"可用"。
+        {
+          label: 'halfopen-one', provider: 'halfopen-one', model: 'deepseek-v4.1-flash',
+          enabled: true, available: true, cooling: false, halfOpen: true, probeFails: 2, ready: false,
+          okCount: 1, failCount: 2, weight: 2,
+        },
       ],
     },
     {
@@ -281,6 +287,7 @@ check('同壳子的池归到一组', collapsed.includes('2 个小池'), collapse
 check('两个池各有一张卡', findAll(tree, node => node.type === 'button' && buttonText(node) === '复制').length === 2)
 check('概要里有可用数', collapsed.includes('1 可用'), collapsed.slice(0, 220))
 check('概要里有冷却数', collapsed.includes('1 冷却'), collapsed.slice(0, 220))
+check('概要里单独列出待观察数', collapsed.includes('1 待观察'), collapsed.slice(0, 220))
 check('概要里有已删除数', collapsed.includes('1 已删除'), collapsed.slice(0, 240))
 check('概要里有最近恢复时间', collapsed.includes('52 分'), collapsed.slice(0, 260))
 check('概要里露出对外唯一模型号', collapsed.includes('deepseek-v4.1-flash'), collapsed.slice(0, 300))
@@ -298,11 +305,17 @@ await settle()
 tree = render(Component)
 
 const expanded = textsOf(tree).join(' ')
-check('展开后渲染成员表', findAll(tree, node => node.type === 'table').length === 1)
+check('展开后渲染成员卡片容器', findAll(tree, node => node.type === 'div' && node.props?.className === 'klp-members').length === 1)
+check('每个服务商一张卡片', findAll(tree, node => node.type === 'div' && typeof node.props?.className === 'string' && node.props.className.split(' ').includes('klp-member')).length === state.pools[0].members.length)
 check('展开后能看到成员', expanded.includes('open-design-foooolare'), expanded.slice(0, 400))
 check('冷却显示剩余时间', expanded.includes('52 分'), expanded.slice(0, 400))
-check('容量显示上下文与输出', expanded.includes('上下文 1M') && expanded.includes('输出 8K'), expanded.slice(0, 500))
-check('容量显示输入类型', expanded.includes('文本/图片'), expanded.slice(0, 500))
+// 容量（上下文窗口 / 输出 / 输入类型）不再占版面，收进成员名的悬停。
+const memberNameTitles = findAll(tree, node => typeof node.props?.className === 'string'
+  && node.props.className.split(' ').includes('klp-member-name')).map(node => String(node.props.title ?? '')).join('\n')
+check('悬停里能看到上下文与输出', memberNameTitles.includes('上下文 1M') && memberNameTitles.includes('输出 8K'), memberNameTitles.slice(0, 500))
+check('悬停里能看到输入类型', memberNameTitles.includes('文本/图片'), memberNameTitles.slice(0, 500))
+check('悬停里能看到服务商与模型', memberNameTitles.includes('open-design-foooolare / '), memberNameTitles.slice(0, 500))
+check('卡片正文不再重复容量', !expanded.includes('上下文 1M'), expanded.slice(0, 500))
 // 统计行只留四项：冷缺（在状态那行）、消耗 token、延迟、缓存率。
 // 入出明细、吐字速度、成功/失败次数都进悬停提示，不占正文。
 const usageNode = findAll(tree, node => typeof node.props?.title === 'string' && node.props.title.includes('3 次成功'))[0]
@@ -317,14 +330,19 @@ if (usageNode !== undefined) {
   check('悬停提示里有吐字速度', usageNode.props.title.includes('1250 tok/s'), usageNode.props.title)
 }
 check('没有用量时不写 0', !expanded.includes('消耗 0'), expanded.slice(0, 600))
-check('失败原因可见', expanded.includes('insufficient_balance') || expanded.includes('quota'), expanded.slice(0, 600))
+// 上游原文不再占一行：状态里已经是人话（额度用尽），原文留在状态/统计的悬停里。
+check('失败原因是人话', expanded.includes('额度用尽'), expanded.slice(0, 600))
+const hoverAll = findAll(tree, node => typeof node.props?.title === 'string')
+  .map(node => node.props.title).join('\n')
+check('上游原文留在悬停里', hoverAll.includes('insufficient_balance') || hoverAll.includes('quota'), hoverAll.slice(0, 800))
 check('被删的服务商标出来', expanded.includes('服务商已删除'), expanded.slice(0, 600))
 check('找到收起箭头', findButton(tree, '▾') !== undefined)
 
-// 拖动排序：成员行和池卡都该是 draggable，并且挂上了拖拽处理
-const draggableRows = findAll(tree, node => node.type === 'tr' && node.props?.draggable === true)
-check('成员行可拖', draggableRows.length === 3, `draggable tr = ${draggableRows.length}`)
-check('成员行有 dragstart', draggableRows.every(node => typeof node.props.onDragStart === 'function'))
+// 拖动排序：成员卡和池卡都该是 draggable，并且挂上了拖拽处理
+const draggableRows = findAll(tree, node => node.type === 'div' && node.props?.draggable === true
+  && typeof node.props?.className === 'string' && node.props.className.split(' ').includes('klp-member'))
+check('成员卡可拖', draggableRows.length === state.pools[0].members.length, `draggable member = ${draggableRows.length}`)
+check('成员卡有 dragstart', draggableRows.every(node => typeof node.props.onDragStart === 'function'))
 const draggableCards = findAll(tree, node => node.type === 'div' && node.props?.draggable === true)
 check('池卡可拖', draggableCards.length >= 2, `draggable div = ${draggableCards.length}`)
 if (draggableRows.length > 0) {
@@ -424,10 +442,61 @@ if (effortSelects.length > 0) {
   }
 }
 
+// ---- 优先级（1 最优先；改数字等于重排成员位置）----
+{
+  const prioritySelects = findAll(tree, node => node.type === 'select'
+    && typeof node.props['aria-label'] === 'string'
+    && node.props['aria-label'].includes('优先级'))
+  check('每个成员都有优先级下拉', prioritySelects.length === state.pools[0].members.length,
+    `实际 ${prioritySelects.length}`)
+  // 优先级就是位置 + 1：第 1 行回显 1、第 2 行回显 2。
+  const shown = prioritySelects.map(node => String(node.props.value))
+  check('优先级按成员顺序回显 1,2,3', shown.join(',') === state.pools[0].members
+    .map((_, i) => String(i + 1)).join(','), shown.join(','))
+  const target = prioritySelects[0]
+  if (target !== undefined) {
+    const options = findAll(target, node => node.type === 'option').map(option => option.props.value)
+    check('优先级下拉的档数等于成员数', options.length === state.pools[0].members.length, options.join(','))
+    target.props.onChange({ target: { value: '3' } })
+    await settle()
+    const post = calls.filter(c => c.url.endsWith('/api/member/priority') && c.method === 'POST').at(-1)
+    check('改优先级发了 POST /api/member/priority', post !== undefined)
+    if (post !== undefined) {
+      const body = JSON.parse(post.body)
+      eq('优先级请求带池路由', body.route, 'pool')
+      eq('优先级请求带成员标签', body.label, 'open-design-foooolare')
+      eq('优先级按数字发出去', body.priority, 3)
+    }
+  }
+}
+
+// ---- 调度方式（默认按优先级，可切轮流分流）----
+{
+  const toggle = findAll(tree, node => node.type === 'button'
+    && /^调度：/.test(buttonText(node)))[0]
+  check('池卡片上有调度方式按钮', toggle !== undefined)
+  if (toggle !== undefined) {
+    check('默认显示「按优先级」', buttonText(toggle).includes('按优先级'), buttonText(toggle))
+    toggle.props.onClick()
+    await settle()
+    const post = calls.filter(c => c.url.endsWith('/api/pool/rotation') && c.method === 'POST').at(-1)
+    check('切调度发了 POST /api/pool/rotation', post !== undefined)
+    if (post !== undefined) {
+      const body = JSON.parse(post.body)
+      eq('切调度带池路由', body.route, 'pool')
+      eq('切成轮流分流', body.rotation, true)
+    }
+  }
+}
+
+// ---- 半开状态 ----
+check('半开成员显示「待观察」而不是「可用」', expanded.includes('待观察'), expanded.slice(0, 500))
+check('半开成员显示已试次数', expanded.includes('已试 2 次'), expanded.slice(0, 500))
+
 // ---- 手动检测 ----
 tree = render(Component)
 const probeButtons = findAll(tree, node => node.type === 'button' && buttonText(node) === '检测')
-check('展开后每个成员都有检测按钮', probeButtons.length === 3, `实际 ${probeButtons.length}`)
+check('展开后每个成员都有检测按钮', probeButtons.length === state.pools[0].members.length, `实际 ${probeButtons.length}`)
 const probeButton = findButton(tree, '检测')
 if (probeButton !== undefined) {
   probeButton.props.onClick()
@@ -442,9 +511,8 @@ if (probeButton !== undefined) {
   }
 }
 
-// 检测结论要回显在表格里，而且必须把「推理开没开」说清楚。
-// 旧设计把结论藏起来、只看状态列（可用/冷却），结果用户从「检测通过」误以为推理开了 ——
-// 而旧探针根本不发思考档位，压根测不出推理。现在三态必须都显示出来。
+// 检测结论：通过的结论不再占版面，进「检测」按钮的悬停；只有异常（推理未生效、
+// 探不通）才在卡片上冒出来占一行。三态仍然都能读到，只是收进了该在的地方。
 state.pools[0].members[0].probe = {
   status: 'ok', at: Date.now(), elapsedMs: 1234, effort: 'medium', reasoning: 'observed', reasoningChars: 42, sample: 'pong',
 }
@@ -455,12 +523,15 @@ state.pools[0].members[2].probe = {
   status: 'ok', at: Date.now(), elapsedMs: 700, reasoning: 'not-applicable',
 }
 tree = render(Component)
+const titleAll = findAll(tree, node => typeof node.props?.title === 'string')
+  .map(node => node.props.title).join('\n')
+check('推理确实开着时在悬停里明说「推理已开」', titleAll.includes('推理已开'), titleAll.slice(0, 600))
+check('回了思考内容的那条也说清楚', titleAll.includes('推理已开') && titleAll.includes('medium'), titleAll.slice(0, 600))
+// 「推理未生效」是需要提醒的结论，直接显示在卡片上。
 const probeTextAll = textsOf(tree).join(' ')
-check('渲染检测通过', probeTextAll.includes('检测通过'), probeTextAll.slice(0, 600))
-check('推理确实开着时明说「推理已开」', probeTextAll.includes('推理已开'), probeTextAll.slice(0, 600))
-check('发了档位却没思考内容时明说「推理未生效」', probeTextAll.includes('推理未生效'), probeTextAll.slice(0, 600))
-check('不涉及推理时也说出来', probeTextAll.includes('不涉及推理'), probeTextAll.slice(0, 600))
-check('回显验的是哪一档', probeTextAll.includes('medium') && probeTextAll.includes('high'), probeTextAll.slice(0, 600))
+check('推理未生效直接显示在卡片上', probeTextAll.includes('推理未生效'), probeTextAll.slice(0, 600))
+// 「不涉及推理」不算异常（成员行的思考档本来就显示 —），收进悬停即可。
+check('不涉及推理在悬停里', titleAll.includes('不涉及推理'), titleAll.slice(0, 800))
 check('检测结论仍留在数据里', state.pools[0].members[0].probe.status === 'ok')
 
 // 检测失败也要说清楚失败原因和当时试的档位
@@ -576,9 +647,13 @@ if (providerSelect !== undefined) {
   const dark = solidStyle(theme)
   check('深色下算出了按钮底色', dark?.['--klp-solid-fill'] === '#0eb961', JSON.stringify(dark?.['--klp-solid-fill']))
   check('深色下按钮字色不是白色', dark?.['--klp-solid-ink'] === '#141414', JSON.stringify(dark?.['--klp-solid-ink']))
+  // 优先级徽章、聚焦框、拖动落点都吃 --klp-accent；只铺给实心按钮的话，设置页的
+  // 徽章会是 DS Bot 的固定业务色，和独立面板的主题强调色对不上。
+  check('主题 accent 同时覆盖优先级徽章色', dark?.['--klp-accent'] === '#0eb961', JSON.stringify(dark?.['--klp-accent']))
   const light = solidStyle({ ...theme, mode: 'light' })
   check('浅色下算出了按钮底色', light?.['--klp-solid-fill'] === '#0d0d0d', JSON.stringify(light?.['--klp-solid-fill']))
   check('浅色下按钮用白字', light?.['--klp-solid-ink'] === '#ffffff', JSON.stringify(light?.['--klp-solid-ink']))
+  check('浅色下徽章也跟随主题 accent', light?.['--klp-accent'] === '#0d0d0d', JSON.stringify(light?.['--klp-accent']))
   check('主题读不到时不动按钮样式', solidStyle({ known: false }) === undefined)
   check('theme 为 null 时不动按钮样式', solidStyle(null) === undefined)
 

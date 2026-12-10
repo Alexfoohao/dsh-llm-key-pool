@@ -168,6 +168,60 @@
   .card.klp-dragging { opacity: .5; }
   .card.klp-drop-before { box-shadow: inset 0 3px 0 var(--accent); }
   .card.klp-drop-after { box-shadow: inset 0 -3px 0 var(--accent); }
+  /* 成员卡片：每个服务商一张，左右自动铺满、窄屏自动单列。 */
+  .members {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 10px;
+  }
+  .member {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border: .5px solid var(--line-weak);
+    border-radius: 10px;
+    background: var(--card);
+    cursor: grab;
+    min-width: 0;
+  }
+  .member:hover { background: var(--hover); }
+  .member.klp-dragging { opacity: .4; }
+  .member.klp-drop-before { box-shadow: inset 3px 0 0 var(--accent); }
+  .member.klp-drop-after { box-shadow: inset -3px 0 0 var(--accent); }
+  .member-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .priority {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    border: none;
+    padding: 0;
+    text-align: center;
+    text-align-last: center;
+    font: 600 12px/1 var(--mono);
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    outline: none;
+    appearance: none;
+    -webkit-appearance: none;
+  }
+  .priority.pr-1 { background: var(--accent); color: #fff; }
+  .priority.pr-2 { background: var(--accent); color: #fff; opacity: .55; }
+  .priority.pr-n { background: var(--tag); color: var(--tag-ink); }
+  .priority:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .member-who { flex: 1; min-width: 0; }
+  .member-name { flex: 1; min-width: 0; font-size: 13px; line-height: 19px; }
+  .member-state { flex: none; text-align: right; white-space: nowrap; }
+  .member-ops {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: .5px solid var(--line-weak);
+  }
   /* 抓在输入框、下拉、按钮上时不启动拖拽，保证这些控件照常使用。 */
   .card input, .card select, .card button, .card a { cursor: auto; }
   .mono { font-family: var(--mono); font-size: 11.5px; line-height: 16px; color: var(--ink3); word-break: break-word; }
@@ -643,6 +697,10 @@ let dragState = null
 
 function dropSide(node, event) {
   const rect = node.getBoundingClientRect()
+  // 成员是横向铺的卡片，落点按左右半边算；池卡片是纵向堆的，按上下半边算。
+  if (node.classList.contains('member')) {
+    return event.clientX < rect.left + rect.width / 2 ? 'before' : 'after'
+  }
   return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
 }
 
@@ -1044,6 +1102,9 @@ function renderPool(pool, index, total) {
 
   const summaryParts = [`${pool.members.length} 成员`, `${ready} 可用`]
   if (cooling > 0) summaryParts.push(`${cooling} 冷却`)
+  // 半开单独列出：否则看到「3 成员 · 1 可用」会以为另外两个都在硬冷却。
+  const halfOpenCount = pool.members.filter(m => m.halfOpen === true).length
+  if (halfOpenCount > 0) summaryParts.push(`${halfOpenCount} 待观察`)
   if (dead > 0) summaryParts.push(`${dead} 已删除`)
   if (cooling > 0 && pool.nextRecoverySeconds) summaryParts.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
@@ -1094,6 +1155,18 @@ function renderPool(pool, index, total) {
         try {
           await api('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
           toast(pool.shareCooldown ? '冷却改成独立记账' : '冷却改成跟其他池共享')
+          await loadState()
+        } catch (e) { toast(e.message, true) }
+      },
+    }),
+    el('button', {
+      text: pool.rotation ? '调度：轮流分流' : '调度：按优先级',
+      title: pool.rotation
+        ? '当前每条线轮流当头、按权重分份额。点一下改成「按优先级」：永远先试 1 号，用不了才往后'
+        : '当前永远先试 1 号，冷却或失败才往后。点一下改成「轮流分流」：每个请求换一条线，按权重分份额',
+      onclick: async () => {
+        try {
+          await api('/api/pool/rotation', { route: pool.route, rotation: !pool.rotation })
           await loadState()
         } catch (e) { toast(e.message, true) }
       },
@@ -1157,19 +1230,8 @@ function renderPool(pool, index, total) {
     return card
   }
 
-  const table = el('table')
-  const colgroup = el('colgroup')
-  for (const cls of ['col-rank', 'col-who', '', 'col-ops']) {
-    colgroup.append(el('col', cls === '' ? {} : { class: cls }))
-  }
-  table.append(colgroup)
-  table.append(el('thead', {}, [el('tr', {}, [
-    el('th', { text: '序', scope: 'col' }),
-    el('th', { text: '成员 / 容量 / 服务商', scope: 'col' }),
-    el('th', { text: '状态 / 统计', scope: 'col' }),
-    el('th', { text: '思考 / 操作', scope: 'col', class: 'th-ops' }),
-  ])]))
-  const tbody = el('tbody')
+  // 成员用卡片：每个服务商一张，左右自动铺满、窄屏自动单列。
+  const memberGrid = el('div', { class: 'members' })
   pool.members.forEach((member, mIndex) => {
     const kind = typeof member.lastKind === 'string' ? member.lastKind.toLowerCase().replace(/[^a-z]/g, '') : ''
     const code = member.lastCode === undefined || member.lastCode === null ? '' : String(member.lastCode)
@@ -1180,8 +1242,20 @@ function renderPool(pool, index, total) {
       : !member.enabled
         ? el('span', { class: 'state tone-dim', text: '已停用' })
         : member.cooling
-          ? el('span', { class: 'state tone-warn', text: `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText ? ` · ${reasonText}` : ''}` })
-          : el('span', { class: 'state tone-ok', text: '可用' })
+          ? el('span', {
+            class: 'state tone-warn',
+            text: `冷却 ${fmtLeft(member.coolingSecondsLeft)}${reasonText ? ` · ${reasonText}` : ''}`,
+            title: member.lastMessage === undefined ? undefined : `上游原文：${String(member.lastMessage).slice(0, 400)}`,
+          })
+          // 半开：冷却到期但此前被撞回来过。随时能派，只是先让着别人。如实显示，
+          // 否则会被误读成「已经好了」。
+          : member.halfOpen === true
+            ? el('span', {
+              class: 'state tone-warn',
+              text: `待观察${typeof member.probeFails === 'number' && member.probeFails > 0 ? ` · 已试 ${member.probeFails} 次` : ''}`,
+              title: '冷却已到期，但它上次解封时又失败过。池里还有别的可用成员时先不派它，只剩它时才放行；连续失败越多次，续冷时间按 2 的幂拉长（最多 6 小时）。想立刻放回轮转就点卡片头的「清冷却」。',
+            })
+            : el('span', { class: 'state tone-ok', text: '可用' })
 
     // 统计行只留用户要的四项（冷缺在状态里、token/缓存/延迟在这里）；入出明细、
     // 吐字速度和成功失败次数都挪到悬停提示，不占版面。
@@ -1265,25 +1339,34 @@ function renderPool(pool, index, total) {
       return select
     })()
 
+    // 优先级：1 最优先。它就是成员在池里的位置，改数字等于把这一行挪过去，
+    // 和拖动排序落到同一个接口，界面怎么排调度就怎么试。
+    // 优先级：既是显示也是入口。全卡片只出现这一次（顶部圆形徽章），底部不再重复。
+    const priorityControl = (() => {
+      const current = mIndex + 1
+      const tone = current === 1 ? 'pr-1' : current <= 3 ? 'pr-2' : 'pr-n'
+      const select = el('select', {
+        class: `priority ${tone}`,
+        'aria-label': `${member.label} 的优先级`,
+        title: `优先级 ${current}：1 最优先，永远先试它，用不了才轮到后面的。改数字会把这一张卡挪到对应位置`,
+      })
+      for (let position = 1; position <= pool.members.length; position += 1) {
+        select.append(el('option', { value: String(position), text: `${position}` }))
+      }
+      select.value = String(current)
+      select.addEventListener('change', async () => {
+        try {
+          await api('/api/member/priority', { route: pool.route, label: member.label, priority: Number(select.value) })
+          await loadState()
+        } catch (e) {
+          select.value = String(current)
+          toast(e.message, true)
+        }
+      })
+      return select
+    })()
+
     const actions = el('div', { class: 'acts' }, [
-      el('button', {
-        class: 'icon', text: '↑', 'aria-label': '往前排',
-        disabled: mIndex === 0 ? 'disabled' : undefined,
-        title: '往前排（先试它）',
-        onclick: async () => {
-          try { await api('/api/member/move', { route: pool.route, label: member.label, dir: -1 }); await loadState() }
-          catch (e) { toast(e.message, true) }
-        },
-      }),
-      el('button', {
-        class: 'icon', text: '↓', 'aria-label': '往后排',
-        disabled: mIndex === pool.members.length - 1 ? 'disabled' : undefined,
-        title: '往后排',
-        onclick: async () => {
-          try { await api('/api/member/move', { route: pool.route, label: member.label, dir: 1 }); await loadState() }
-          catch (e) { toast(e.message, true) }
-        },
-      }),
       el('button', {
         text: '检测',
         title: '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却',
@@ -1327,43 +1410,41 @@ function renderPool(pool, index, total) {
       }),
     ])
 
-    const row = el('tr', {}, [
-      el('td', { class: 'num mono', text: String(mIndex + 1) }),
-      el('td', {}, [
-        el('div', { class: 'cell clip', title: member.label, text: member.label }),
-        el('div', { class: 'mono clip', title: capacityText(member), text: capacityText(member) }),
-        el('div', { class: 'mono clip', title: `${member.provider} / ${member.model}`, text: `${member.provider} / ${member.model}` }),
+    // 一张卡 = 一个服务商。默认只留「谁 / 能不能用 / 消耗多少」，其余进悬停：
+    // 服务商全名、模型号、上下文容量、直方、上游原文都不占版面。
+    const showProbe = probeLine !== null && (probeLine.tone === 'warn' || probeLine.tone === 'bad')
+    const row = el('div', { class: 'member' }, [
+      el('div', { class: 'member-head' }, [
+        priorityControl,
+        el('div', {
+          class: 'cell clip member-name',
+          title: [
+            member.label,
+            `${member.provider} / ${member.model}`,
+            capacityText(member),
+          ].filter(text => text !== '').join('\n'),
+          text: member.label,
+        }),
+        status,
       ]),
-      el('td', {}, [
-        el('div', {}, [status]),
-        stats === ''
-          ? document.createTextNode('')
-          : el('div', { class: 'mono clip', title: detail, text: stats }),
-        // 检测结论：通不通 + 推理开没开。推理那一条最容易被误读成「检测通过＝推理开了」，
-        // 所以常驻显示、并和状态行用同一套颜色语义。
-        probeLine === null
-          ? document.createTextNode('')
-          : el('div', {
-            class: `mono clip clip-1 tone-${probeLine.tone}`,
-            title: probeLine.title,
-            text: probeLine.text,
-          }),
-        member.series === undefined
-          ? document.createTextNode('')
-          : el('div', { class: 'mono', style: 'margin-top:4px' }, [
-            sparkline(member.series) ?? document.createTextNode(''),
-          ]),
-        member.cooling && member.lastMessage
-          ? el('div', {
-            class: 'mono clip clip-1',
-            title: member.lastMessage,
-            text: member.lastMessage.replace(/\s+/g, ' '),
-          })
-          : document.createTextNode(''),
-      ]),
-      el('td', { class: 'ops' }, [effortControl, actions]),
+      stats === ''
+        ? document.createTextNode('')
+        : el('div', {
+          class: 'mono clip',
+          title: [detail, capacityText(member)].filter(text => text !== '').join('\n'),
+          text: stats,
+        }),
+      // 检测只有「不对劲」时才占一行；通过的结论在按钮悬停里。
+      showProbe
+        ? el('div', {
+          class: `mono clip clip-1 tone-${probeLine.tone}`,
+          title: probeLine.title,
+          text: probeLine.text,
+        })
+        : document.createTextNode(''),
+      el('div', { class: 'member-ops' }, [effortControl, actions]),
     ])
-    // 拖这一行就是拖这个成员：目标是同池里的另一个成员。
+    // 拖这张卡就是拖这个成员：目标是同池里的另一张卡。
     sortable(row, {
       kind: `member:${pool.route}`,
       key: member.label,
@@ -1376,10 +1457,9 @@ function renderPool(pool, index, total) {
         } catch (e) { toast(e.message, true) }
       },
     })
-    tbody.append(row)
+    memberGrid.append(row)
   })
-  table.append(tbody)
-  card.append(el('div', { class: 'scroll' }, [table]))
+  card.append(memberGrid)
 
   // 添加成员：服务商 → 模型
   const providerSelect = el('select', { 'aria-label': '选服务商' })
