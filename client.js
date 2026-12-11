@@ -86,10 +86,20 @@ window.__ModuleLoader__.load({
 .klp-note{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-ink3)}
 .klp-err{margin:0;font-size:12.5px;line-height:18px;color:var(--klp-bad-text)}
 .klp-card{border:.5px solid var(--klp-stroke);border-radius:var(--klp-r4);background:var(--klp-card);box-shadow:var(--klp-shadow);overflow:hidden}
-.klp-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 14px;min-width:0}
+/* 卡片头分两块，别混在一个 flex-wrap 里：
+   上面一行只放身份（名称、状态、路由、模型、思考档），下面一行左状态右操作。
+   以前全塞在一层，换行后摘要独占一行贴左、按钮组独占一行贴右，
+   中间留下一大片对角空白，看着像布局塌了。 */
+.klp-card-head{display:flex;flex-direction:column;gap:8px;padding:12px 14px;min-width:0}
 .klp-card-head.klp-has-body{border-bottom:.5px solid var(--klp-line-weak)}
-/* 卡片头右侧那组操作：自己一行、靠右，挤的时候整组换行。 */
-.klp-head-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto}
+.klp-card-id{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+/* 状态与操作同一行的两端：左边这个池现在什么状况，右边能对它做什么。 */
+.klp-card-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.klp-card-sum{flex:1 1 auto;font-size:12px;line-height:18px;color:var(--klp-ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.klp-head-acts{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;flex:none;margin-left:auto}
+/* 「⋯」展开后的次要动作：占一行自己排，不开浮层 —— 卡片是 overflow:hidden，
+   浮层会被裁掉半截，展开成实体行反而更稳。 */
+.klp-head-more{flex:1 0 100%;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;padding-top:6px;margin-top:2px;border-top:.5px solid var(--klp-line-weak)}
 /* 池级汇总带：一行看完"这个池今天烧了多少、命中多少、稳不稳"。收起状态也显示。 */
 .klp-summary{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:9px 14px;font-size:12.5px;line-height:18px;color:var(--klp-ink3);min-width:0}
 .klp-card-head:not(.klp-has-body)+.klp-summary{border-top:.5px solid var(--klp-line-weak)}
@@ -862,6 +872,8 @@ window.__ModuleLoader__.load({
       const [dragging, setDragging] = React.useState(null)
       const [rowMark, setRowMark] = React.useState({ key: null, side: null })
       const [cardMark, setCardMark] = React.useState(null)
+      // 卡片头「⋯」展开状态。次要动作收在里面，默认不占版面。
+      const [menu, setMenu] = React.useState(false)
       const probeOne = (label) => props.run(async () => {
         setProbing(prev => Object.assign({}, prev, { [label]: true }))
         try {
@@ -890,36 +902,45 @@ window.__ModuleLoader__.load({
       if (cooling > 0 && pool.nextRecoverySeconds) summary.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
       const head = h('div', { className: `klp-card-head${open ? ' klp-has-body' : ''}` },
-        btn(open ? '▾' : '▸', () => setOpen(!open), {
-          title: open ? '收起' : '展开成员',
-          icon: true,
-          expanded: open,
-        }),
-        h(NameInput, { value: pool.displayName, onSave: save }),
-        h('span', { className: `klp-chip${pool.registered ? ' klp-ok' : ' klp-warn'}` },
-          h('span', { className: 'klp-dot' }),
-          pool.registered ? '在模型选择器里' : '未挂上'),
-        h('span', { className: 'klp-chip klp-code' }, pool.route),
-        h('span', {
-          className: 'klp-chip klp-code',
-          title: '池对外只暴露这一个模型编号；前端不用换',
-        }, pool.model),
-        pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
-          ? h('span', {
-            className: 'klp-chip',
-            title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
-          }, `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`)
-          : null,
-        h('span', { className: `klp-chip${dead > 0 ? ' klp-bad' : ''}` }, summary.join(' · ')),
-        h('span', { className: 'klp-grow' }),
-        // 右侧这组操作自己成一行：卡片头挤的时候整组换行，不会把左边胶囊压扁。
-        h('div', { className: 'klp-head-acts' },
+        // 第一行：这是哪个池。只放身份，不掺操作。
+        h('div', { className: 'klp-card-id' },
+          btn(open ? '▾' : '▸', () => setOpen(!open), {
+            title: open ? '收起' : '展开成员',
+            icon: true,
+            expanded: open,
+          }),
+          h(NameInput, { value: pool.displayName, onSave: save }),
+          h('span', { className: `klp-chip${pool.registered ? ' klp-ok' : ' klp-warn'}` },
+            h('span', { className: 'klp-dot' }),
+            pool.registered ? '在模型选择器里' : '未挂上'),
+          // 模型号和池名常常一模一样（默认就是拿模型号当名字），两个都摆出来
+          // 就是同一个词出现两遍。不一样时才单独标出来。
+          pool.model !== pool.displayName
+            ? h('span', {
+              className: 'klp-chip klp-code',
+              title: '池对外只暴露这一个模型编号；前端不用换',
+            }, pool.model)
+            : null,
+          pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
+            ? h('span', {
+              className: 'klp-chip',
+              title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
+            }, `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`)
+            : null,
+        ),
+        // 第二行：左边一行小字说现状，右边一排按钮说能做什么。两端对齐，
+        // 不再是「摘要独占一行贴左、按钮独占一行贴右」中间留一片空白。
+        h('div', { className: 'klp-card-bar' },
+          h('span', {
+            className: `klp-card-sum${dead > 0 ? ' klp-tone-bad' : ''}`,
+            title: `路由 ${pool.route}`,
+          }, summary.join(' · ')),
+          h('div', { className: 'klp-head-acts' },
+        // 常用三颗常驻，其余收进「⋯」：720px 宽的面板里七颗按钮必然折行，
+        // 一折行摘要就被挤走，条上留出一整块空白。
         btn('复制', () => props.run(() => request('/api/pool/create', { from: pool.route })), {
           title: '复制这个号池的全部成员和顺序，得到一个完全独立的新池',
         }),
-        btn(pool.shareCooldown ? '冷却：共享' : '冷却：独立', () => props.run(() => (
-          request('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
-        )), { title: '独立 = 冷却只记在这个池；共享 = 与同样开了共享的池共用一份账' }),
         // 调度方式：默认按优先级（成员行上的序号就是尝试顺序）。切成轮流分流后，
         // 每个请求换一条线，成员上原来的权重配比重新生效。
         btn(pool.rotation ? '调度：轮流分流' : '调度：按优先级', () => props.run(() => (
@@ -929,11 +950,24 @@ window.__ModuleLoader__.load({
             ? '当前每条线轮流当头、按权重分份额。点一下改成「按优先级」：永远先试 1 号，用不了才往后'
             : '当前永远先试 1 号，冷却或失败才往后。点一下改成「轮流分流」：每个请求换一条线，按权重分份额',
         }),
-        btn('↑', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: -1 })), {
-          disabled: props.index === 0, icon: true, title: '整体上移',
+        btn('⋯', () => setMenu(!menu), {
+          icon: true,
+          title: '更多：冷却记账、上移下移、清冷却、删除',
+          expanded: menu,
         }),
-        btn('↓', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: 1 })), {
-          disabled: props.index === props.total - 1, icon: true, title: '整体下移',
+          ),
+        ),
+        // 收起时不渲染，展开时占一整行排在下面；永远在树里的只有上面三颗。
+        menu
+          ? h('div', { className: 'klp-head-more' },
+        btn(pool.shareCooldown ? '冷却：共享' : '冷却：独立', () => props.run(() => (
+          request('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
+        )), { title: '独立 = 冷却只记在这个池；共享 = 与同样开了共享的池共用一份账' }),
+        btn('上移', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: -1 })), {
+          disabled: props.index === 0, title: '整体上移',
+        }),
+        btn('下移', () => props.run(() => request('/api/pool/move', { route: pool.route, dir: 1 })), {
+          disabled: props.index === props.total - 1, title: '整体下移',
         }),
         btn('清冷却', () => props.run(() => request('/api/reset', { route: pool.route })), {
           title: '把这个池里所有成员立刻放回调度',
@@ -948,7 +982,8 @@ window.__ModuleLoader__.load({
           })
           if (yes === true) props.run(() => request('/api/pool/delete', { route: pool.route }))
         }, { disabled: props.total <= 1, danger: true, title: props.total <= 1 ? '至少要留一个号池' : '删掉这个号池' }),
-        ),
+          )
+          : null,
       )
 
       // 拖整张卡 = 挪整个号池。从成员表里起手的不算（那是拖成员）。

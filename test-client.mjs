@@ -489,6 +489,48 @@ if (effortSelects.length > 0) {
   }
 }
 
+// ---- 卡片头布局：身份一行、状态与操作一行，不许挤成一团 ----
+// 起因：头部曾经是一个 flex-wrap 容器，7 个胶囊与 7 个按钮混在一层，换行后
+// 摘要独占一行贴左、按钮组独占一行贴右，中间空出一大块，看着像布局塌了。
+{
+  const headEl = findAll(tree, node => typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-card-head'))[0]
+  check('卡片头是一个容器', headEl !== undefined)
+  const idRow = findAll(tree, node => typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-card-id'))[0]
+  const bar = findAll(tree, node => typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-card-bar'))[0]
+  check('卡片头分身份行', idRow !== undefined)
+  check('卡片头分状态操作行', bar !== undefined)
+  if (bar !== undefined) {
+    // 摘要和按钮组必须是同一行的两个子节点，不能各自被挤到独立一行。
+    const sum = findAll(bar, node => typeof node.props?.className === 'string'
+      && node.props.className.includes('klp-card-sum'))[0]
+    const acts = findAll(bar, node => typeof node.props?.className === 'string'
+      && node.props.className.split(' ').includes('klp-head-acts'))[0]
+    check('状态与操作在同一行', sum !== undefined && acts !== undefined)
+  }
+  // 常用动作常驻，其余收进「⋯」：按钮一多就折行，折行就出空白。
+  const more = findAll(tree, node => node.type === 'button' && buttonText(node) === '⋯')[0]
+  check('有「⋯」收起次要动作', more !== undefined)
+  check('常驻按钮里仍有调度切换', startsWithButton(tree, '调度：') !== undefined)
+  // 次要动作默认不占版面。
+  check('默认不铺开上移下移', findButton(tree, '上移') === undefined)
+  if (more !== undefined) {
+    more.props.onClick()
+    await settle()
+    tree = render(Component)
+    check('展开「⋯」后出现上移', findButton(tree, '上移') !== undefined)
+    check('展开「⋯」后出现清冷却', findButton(tree, '清冷却') !== undefined)
+    check('展开「⋯」后出现冷却记账', startsWithButton(tree, '冷却：') !== undefined)
+    // 收回去，后面断言还在原状态下跑。
+    const more2 = findAll(tree, node => node.type === 'button' && buttonText(node) === '⋯')[0]
+    if (more2 !== undefined) more2.props.onClick()
+    await settle()
+    tree = render(Component)
+  }
+}
+
 // ---- 半开状态 ----
 check('半开成员显示「待观察」而不是「可用」', expanded.includes('待观察'), expanded.slice(0, 500))
 check('半开成员显示已试次数', expanded.includes('已试 2 次'), expanded.slice(0, 500))
@@ -714,6 +756,21 @@ if (providerSelect !== undefined) {
   // ---- 刷新不打断输入：草稿只在后台值真的变了才回填 ----
   check('client.js 里有 useDraft', /function useDraft\(/.test(source))
   check('输入框不再无条件跟随后台值', !/React\.useEffect\(\(\) => \{ setDraft\(props\.value\) \}, \[props\.value\]\)/.test(source))
+
+  // ---- 两个界面结构一致：设置页区块与独立面板必须同形 ----
+  // 起因：卡片头挤成三行、「⋯」收起次要动作这套改法只落到一边，
+  // 另一个界面就会退回旧样子。这里直接读 panel.html 的源码卡住两边同构。
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    for (const [label, pattern] of [
+      ['面板也把卡片头拆成身份行', /\.card-id\s*\{/],
+      ['面板也有状态操作行', /\.card-bar\s*\{/],
+      ['面板也把次要动作收进展开行', /\.head-more\s*\{/],
+      ['面板的状态操作行不换行', /\.head-acts\s*\{[^}]*flex-wrap:\s*nowrap/],
+    ]) check(label, pattern.test(panel), pattern.source)
+    check('面板也渲染「⋯」入口', /text:\s*'⋯'/.test(panel))
+    check('client.js 的状态操作行不换行', /\.klp-head-acts\{[^}]*flex-wrap:nowrap/.test(source))
+  }
 
   // ---- 空池引导 ----
   check('空池有下一步按钮', /新建第一个号池/.test(source))

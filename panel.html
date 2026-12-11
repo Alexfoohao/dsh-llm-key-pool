@@ -134,10 +134,22 @@
     border: .5px solid var(--stroke); border-radius: var(--r4);
     background: var(--card); box-shadow: var(--shadow); overflow: hidden;
   }
-  .card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 12px 14px; min-width: 0; }
+  /* 卡片头分两块，别混在一个 flex-wrap 里：
+     上排只放身份（名称、状态、模型、思考档），下排左状态右操作。
+     以前全塞在一层，换行后摘要独占一行贴左、按钮组独占一行贴右，
+     中间留一大片对角空白，看着像布局塌了。 */
+  .card-head { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; min-width: 0; }
   .card-head.has-body { border-bottom: .5px solid var(--line-weak); }
-  /* 卡片头右侧那排操作：只让这一组整体换行，不跟左边的胶囊混着挤。 */
-  .head-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+  .card-id { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  /* 状态与操作同一行两端：左边这个池现在什么状况，右边能对它做什么。
+     不换行 —— 一换行摘要就被挤到单独一行、按钮另起一行，中间空一块。 */
+  .card-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .card-sum { flex: 1 1 auto; font-size: 12px; line-height: 18px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .card-sum.bad { color: var(--bad); }
+  .head-acts { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex: none; margin-left: auto; }
+  /* 「⋯」展开后的次要动作占一行自己排，不开浮层 —— 卡片是 overflow:hidden，
+     浮层会被裁掉半截，展开成实体行反而更稳。 */
+  .head-more { flex: 1 0 100%; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; padding-top: 6px; margin-top: 2px; border-top: .5px solid var(--line-weak); }
   .name {
     flex: none; height: 26px; min-width: 110px; max-width: 240px; padding: 0 8px;
     border: 1px solid transparent; border-radius: var(--r2); background: transparent;
@@ -904,6 +916,8 @@ function capacityText(member) {
 
 /** 哪些号池是展开的。默认全部收起。 */
 const openState = new Map()
+/** 哪个池卡片头的「⋯」是展开的。同一时刻只开一个。 */
+const menuState = new Map()
 
 /** 一份统计（成员或池级）折算成界面要的几样数；全空返回 null。 */
 function figures(usage) {
@@ -1078,6 +1092,7 @@ function renderPool(pool, index, total) {
   const cooling = pool.coolingCount ?? 0
   const dead = pool.deadCount ?? 0
   const isOpen = openState.get(pool.route) === true
+  const headMenu = menuState.get(pool.route) === true ? 'open' : null
   const card = el('div', { class: 'card' })
 
   const nameInput = el('input', { class: 'name', type: 'text', value: pool.displayName, 'aria-label': '号池名字' })
@@ -1109,34 +1124,42 @@ function renderPool(pool, index, total) {
   if (cooling > 0 && pool.nextRecoverySeconds) summaryParts.push(`最近 ${fmtLeft(pool.nextRecoverySeconds)}后恢复`)
 
   const head = el('div', { class: `card-head${isOpen ? ' has-body' : ''}` }, [
-    el('button', {
-      class: 'icon',
-      text: isOpen ? '▾' : '▸',
-      title: isOpen ? '收起' : '展开成员',
-      'aria-expanded': isOpen ? 'true' : 'false',
-      'aria-label': isOpen ? '收起成员表' : '展开成员表',
-      onclick: () => {
-        openState.set(pool.route, !isOpen)
-        render()
-      },
-    }),
-    nameInput,
-    el('span', { class: `chip${pool.registered ? ' ok' : ' warn'}` }, [
-      el('span', { class: 'dot' }),
-      document.createTextNode(pool.registered ? '在模型选择器里' : '未挂上'),
+    el('div', { class: 'card-id' }, [
+      el('button', {
+        class: 'icon',
+        text: isOpen ? '▾' : '▸',
+        title: isOpen ? '收起' : '展开成员',
+        'aria-expanded': isOpen ? 'true' : 'false',
+        'aria-label': isOpen ? '收起成员表' : '展开成员表',
+        onclick: () => {
+          openState.set(pool.route, !isOpen)
+          render()
+        },
+      }),
+      nameInput,
+      el('span', { class: `chip${pool.registered ? ' ok' : ' warn'}` }, [
+        el('span', { class: 'dot' }),
+        document.createTextNode(pool.registered ? '在模型选择器里' : '未挂上'),
+      ]),
+      // 模型号和池名常常一模一样（默认就拿模型号当名字），两个都摆出来
+      // 就是同一个词出现两遍。不一样时才单独标。
+      pool.model !== pool.displayName
+        ? el('span', { class: 'chip code', text: pool.model, title: '池对外只暴露这一个模型编号；前端不用换' })
+        : document.createTextNode(''),
+      pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
+        ? el('span', {
+          class: 'chip',
+          text: `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`,
+          title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
+        })
+        : document.createTextNode(''),
     ]),
-    el('span', { class: 'chip code', text: pool.route }),
-    el('span', { class: 'chip code', text: pool.model, title: '池对外只暴露这一个模型编号；前端不用换' }),
-    pool.reasoning !== undefined && Array.isArray(pool.reasoning.efforts) && pool.reasoning.efforts.length > 0
-      ? el('span', {
-        class: 'chip',
-        text: `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`,
-        title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
-      })
-      : document.createTextNode(''),
-    el('span', { class: `chip${dead > 0 ? ' bad' : ''}`, text: summaryParts.join(' · ') }),
-    el('span', { class: 'grow' }),
-    el('div', { class: 'head-acts' }, [
+    // 下排：左边一行小字说现状，右边一排按钮说能做什么。
+    el('div', { class: 'card-bar' }, [
+      el('span', { class: `card-sum${dead > 0 ? ' bad' : ''}`, text: summaryParts.join(' · '), title: `路由 ${pool.route}` }),
+      el('div', { class: 'head-acts' }, [
+    // 常用三颗常驻，其余收进「⋯」。720px 宽的面板里七颗按钮必然折行，
+    // 一折行摘要就被挤到单独一行，中间留一块空白。
     el('button', {
       text: '复制',
       title: '复制这个号池的全部成员和顺序，得到一个完全独立的池子',
@@ -1144,17 +1167,6 @@ function renderPool(pool, index, total) {
         try {
           const data = await api('/api/pool/create', { from: pool.route })
           toast(`已复制成「${data.result.displayName}」`)
-          await loadState()
-        } catch (e) { toast(e.message, true) }
-      },
-    }),
-    el('button', {
-      text: pool.shareCooldown ? '冷却：共享' : '冷却：独立',
-      title: '独立 = 这个池的冷却只记在自己账上；共享 = 同一个 key 在其他池被冷却时这里也算冷却',
-      onclick: async () => {
-        try {
-          await api('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
-          toast(pool.shareCooldown ? '冷却改成独立记账' : '冷却改成跟其他池共享')
           await loadState()
         } catch (e) { toast(e.message, true) }
       },
@@ -1172,47 +1184,73 @@ function renderPool(pool, index, total) {
       },
     }),
     el('button', {
-      class: 'icon', text: '↑', title: '整体上移', 'aria-label': '号池整体上移',
-      disabled: index === 0 ? 'disabled' : undefined,
-      onclick: async () => {
-        try { await api('/api/pool/move', { route: pool.route, dir: -1 }); await loadState() }
-        catch (e) { toast(e.message, true) }
+      class: 'icon', text: '⋯',
+      title: '更多：冷却记账、上移下移、清冷却、删除',
+      'aria-label': '更多操作',
+      'aria-expanded': headMenu === 'open' ? 'true' : 'false',
+      onclick: () => {
+        menuState.set(pool.route, headMenu !== 'open')
+        render()
       },
     }),
-    el('button', {
-      class: 'icon', text: '↓', title: '整体下移', 'aria-label': '号池整体下移',
-      disabled: index === total - 1 ? 'disabled' : undefined,
-      onclick: async () => {
-        try { await api('/api/pool/move', { route: pool.route, dir: 1 }); await loadState() }
-        catch (e) { toast(e.message, true) }
-      },
-    }),
-    el('button', {
-      text: '清冷却', title: '把这个池里所有成员立刻放回调度',
-      onclick: async () => {
-        try {
-          const data = await api('/api/reset', { route: pool.route })
-          toast(`清了 ${data.result.cleared.length} 个`)
-          await loadState()
-        } catch (e) { toast(e.message, true) }
-      },
-    }),
-    el('button', {
-      class: 'danger', text: '删除',
-      disabled: total <= 1 ? 'disabled' : undefined,
-      title: total <= 1 ? '至少要留一个号池' : '删掉这个号池',
-      onclick: async () => {
-        const yes = await ask({
-          title: '删除号池',
-          body: `删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`,
-          confirmLabel: '删除',
-          danger: true,
-        })
-        if (yes !== true) return
-        try { await api('/api/pool/delete', { route: pool.route }); toast('已删除'); await loadState() }
-        catch (e) { toast(e.message, true) }
-      },
-    }),
+    ]),
+    headMenu === 'open'
+      ? el('div', { class: 'head-more' }, [
+        el('button', {
+          text: pool.shareCooldown ? '冷却：共享' : '冷却：独立',
+          title: '独立 = 这个池的冷却只记在自己账上；共享 = 同一个 key 在其他池被冷却时这里也算冷却',
+          onclick: async () => {
+            try {
+              await api('/api/pool/share', { route: pool.route, shareCooldown: !pool.shareCooldown })
+              toast(pool.shareCooldown ? '冷却改成独立记账' : '冷却改成跟其他池共享')
+              await loadState()
+            } catch (e) { toast(e.message, true) }
+          },
+        }),
+        el('button', {
+          text: '上移', title: '号池整体上移',
+          disabled: index === 0 ? 'disabled' : undefined,
+          onclick: async () => {
+            try { await api('/api/pool/move', { route: pool.route, dir: -1 }); await loadState() }
+            catch (e) { toast(e.message, true) }
+          },
+        }),
+        el('button', {
+          text: '下移', title: '号池整体下移',
+          disabled: index === total - 1 ? 'disabled' : undefined,
+          onclick: async () => {
+            try { await api('/api/pool/move', { route: pool.route, dir: 1 }); await loadState() }
+            catch (e) { toast(e.message, true) }
+          },
+        }),
+        el('button', {
+          text: '清冷却', title: '把这个池里所有成员立刻放回调度',
+          onclick: async () => {
+            try {
+              const data = await api('/api/reset', { route: pool.route })
+              toast(`清了 ${data.result.cleared.length} 个`)
+              await loadState()
+            } catch (e) { toast(e.message, true) }
+          },
+        }),
+        el('button', {
+          class: 'danger', text: '删除',
+          disabled: total <= 1 ? 'disabled' : undefined,
+          title: total <= 1 ? '至少要留一个号池' : '删掉这个号池',
+          onclick: async () => {
+            const yes = await ask({
+              title: '删除号池',
+              body: `删除号池「${pool.displayName}」？用它当模型的地方会选不到它。`,
+              confirmLabel: '删除',
+              danger: true,
+            })
+            if (yes !== true) return
+            try { await api('/api/pool/delete', { route: pool.route }); toast('已删除'); await loadState() }
+            catch (e) { toast(e.message, true) }
+          },
+        }),
+      ])
+      : document.createTextNode(''),
     ]),
   ])
   card.append(head)
