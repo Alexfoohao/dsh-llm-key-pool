@@ -1,7 +1,7 @@
 // 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
-import { classifyFailure, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
+import { classifyFailure, daysUntil, formatLocalDate, memberExpiry, memberExpiryFrom, memberPeriod, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -172,6 +172,146 @@ eq('config/没有池也能装起来', resolveConfig({}).pools.length, 0)
 const labelFix = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }, { provider: 'a', model: 'm' }] }, 0)
 eq('config/重名成员自动加后缀', labelFix.members[1].label, 'a#2')
 
+// ---------- 2b. 会员到期登记 ----------
+// 这一段只验纯函数和配置往返：日期怎么解析、跨重启怎么保留、垃圾输入怎么挡。
+// 为什么值得单独测：日期是全项目里最容易「差一天」的地方（时区、跨月、闰年），
+// 而算错一天意味着用户可能看着「还剩 1 天」把续费拖过去。
+
+// 纯日期：按当地那一天最后一毫秒算 —— 人说的"12-31 到期"是那天还能用。
+{
+  const at = memberExpiry('2026-12-31')
+  check('会员/纯日期解析出当天末刻', typeof at === 'number' && at > 0)
+  eq('会员/纯日期落在当地 12-31', formatLocalDate(at), '2026-12-31')
+  const d = new Date(at)
+  eq('会员/纯日期是当天 23:59:59.999', `${d.getHours()}:${d.getMinutes()}:${d.getSeconds()}`, '23:59:59')
+  eq('会员/纯日期毫秒 999', d.getMilliseconds(), 999)
+}
+// 垃圾输入一律当没登记，不能变成 NaN 或滚到别的月份。
+check('会员/空串不登记', memberExpiry('') === undefined)
+check('会员/纯空白不登记', memberExpiry('   ') === undefined)
+check('会员/文字不登记', memberExpiry('月底') === undefined)
+check('会员/非日期对象不登记', memberExpiry({}) === undefined)
+check('会员/null 不登记', memberExpiry(null) === undefined)
+// 2026-13-45 会被 Date 悄悄滚成 2027-02-14，必须挡掉而不是接受。
+check('会员/13 月 45 日不登记', memberExpiry('2026-13-45') === undefined)
+check('会员/2 月 30 日不登记', memberExpiry('2026-02-30') === undefined)
+// 闰年该收的收：2028 是闰年。
+eq('会员/闰年 2 月 29 日收下', formatLocalDate(memberExpiry('2028-02-29')), '2028-02-29')
+check('会员/非闰年 2 月 29 日不登记', memberExpiry('2027-02-29') === undefined)
+// 完整时间戳与毫秒数直接收。
+eq('会员/ISO 时间戳收下', formatLocalDate(memberExpiry('2026-12-31T10:00:00Z')), formatLocalDate(Date.parse('2026-12-31T10:00:00Z')))
+check('会员/毫秒数收下', memberExpiry(1798732799999) === 1798732799999)
+check('会员/0 不登记', memberExpiry(0) === undefined)
+check('会员/负数不登记', memberExpiry(-1) === undefined)
+
+// 倒计时按当地自然日：今天到期 = 0，明天 = 1，昨天 = -1。
+// 直接拿毫秒差除 86400000 会在"今天 23:59 到期、现在下午"时算出 0.x 再取整成 0 或 1，
+// 所以必须两边都归零点再减。
+{
+  const now = new Date(2026, 11, 10, 15, 0, 0).getTime() // 当地 12-10 15:00
+  eq('会员/今天到期算 0 天', daysUntil(memberExpiry('2026-12-10'), now), 0)
+  eq('会员/明天到期算 1 天', daysUntil(memberExpiry('2026-12-11'), now), 1)
+  eq('会员/昨天到期算 -1 天', daysUntil(memberExpiry('2026-12-09'), now), -1)
+  eq('会员/下周同一天算 7 天', daysUntil(memberExpiry('2026-12-17'), now), 7)
+  // 上午刚过零点也算今天，不能因为「不到 24 小时」就报 0 天以外的数。
+  eq('会员/凌晨也算当天', daysUntil(memberExpiry('2026-12-10'), new Date(2026, 11, 10, 0, 5, 0).getTime()), 0)
+}
+
+// 配置往返：填了日期要跨重启保留，没填就不要凭空造出一个字段。
+{
+  const withUntil = resolvePool({
+    route: 'p',
+    members: [{ provider: 'a', model: 'm', memberUntil: '2026-12-31' }],
+  }, 0)
+  check('会员/配置里登记了到期日', typeof withUntil.members[0].memberUntil === 'number')
+  eq('会员/配置里到期日保留到日', formatLocalDate(withUntil.members[0].memberUntil), '2026-12-31')
+  const without = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }] }, 0)
+  check('会员/没填就不造字段', without.members[0].memberUntil === undefined)
+  const junk = resolvePool({
+    route: 'p',
+    members: [{ provider: 'a', model: 'm', memberUntil: '不是日期' }],
+  }, 0)
+  check('会员/垃圾日期等于没填', junk.members[0].memberUntil === undefined)
+}
+
+// 会员「开始日 + 周期」→ 到期日。
+// 这是全项目最容易算错一天的地方，也是用户明确点名的口径：别让他填到期日，
+// 让他填买的时候手上有的两个事实（哪天开始、买了多久），到期日自己算。
+{
+  // 一个月：正常跨月。
+  eq('会员/1-15 起一个月到 2-15',
+    formatLocalDate(memberExpiryFrom('2026-01-15', 'month')), '2026-02-15')
+  eq('会员/12-15 起一个月跨年到 1-15',
+    formatLocalDate(memberExpiryFrom('2026-12-15', 'month')), '2027-01-15')
+  // 月末必须**夹住**，不能滚。JS 的 setMonth 会把 1-31 往后推到 3-03，
+  // 那等于白送两天，跟人对「一个月会员」的理解不一样。
+  eq('会员/1-31 起一个月夹到 2-28', formatLocalDate(memberExpiryFrom('2026-01-31', 'month')), '2026-02-28')
+  eq('会员/1-31 起一个月闰年夹到 2-29', formatLocalDate(memberExpiryFrom('2028-01-31', 'month')), '2028-02-29')
+  eq('会员/3-31 起一个月夹到 4-30', formatLocalDate(memberExpiryFrom('2026-03-31', 'month')), '2026-04-30')
+  eq('会员/8-31 起一个月夹到 9-30', formatLocalDate(memberExpiryFrom('2026-08-31', 'month')), '2026-09-30')
+  // 一年。
+  eq('会员/1-01 起一年到次年 1-01',
+    formatLocalDate(memberExpiryFrom('2026-01-01', 'year')), '2027-01-01')
+  eq('会员/2-29 起一年夹到 2-28（次年非闰年）',
+    formatLocalDate(memberExpiryFrom('2028-02-29', 'year')), '2029-02-28')
+  eq('会员/12-31 起一年跨年', formatLocalDate(memberExpiryFrom('2026-12-31', 'year')), '2027-12-31')
+  // 落在当天最后一毫秒 —— 人对"到期日"的理解是那天还能用。
+  {
+    const at = new Date(memberExpiryFrom('2026-03-10', 'month'))
+    eq('会员/到期日算当天末刻', `${at.getHours()}:${at.getMinutes()}:${at.getSeconds()}`, '23:59:59')
+  }
+  // 开始日本身就不存在 → 不登记，而不是悄悄滚成别的日期。
+  check('会员/开始日 2-30 不算', memberExpiryFrom('2026-02-30', 'month') === undefined)
+  check('会员/开始日 13-45 不算', memberExpiryFrom('2026-13-45', 'month') === undefined)
+  check('会员/开始日空串不算', memberExpiryFrom('', 'month') === undefined)
+  check('会员/开始日是文字不算', memberExpiryFrom('下个月', 'month') === undefined)
+  // 周期只认两种；别的值算不出来，就不能登记。
+  check('会员/周期只有 month 和 year', memberExpiryFrom('2026-01-01', 'week') === undefined)
+  check('会员/周期空的不算', memberExpiryFrom('2026-01-01', '') === undefined)
+  eq('会员/周期写法 month 归一', memberPeriod('month'), 'month')
+  eq('会员/周期写法中文字归一', memberPeriod('月'), 'month')
+  eq('会员/周期写法 year 归一', memberPeriod('year'), 'year')
+  eq('会员/周期写法 1y 归一', memberPeriod('1y'), 'year')
+  check('会员/周期垃圾值归一成 undefined', memberPeriod('季度') === undefined)
+
+  // 配置往返：开始日和周期一起保留，否则界面回显不出「哪天起、买了多久」。
+  const term = resolvePool({
+    route: 'p',
+    members: [{ provider: 'a', model: 'm', memberFromDate: '2026-01-31', memberPeriod: 'month' }],
+  }, 0)
+  eq('会员/配置保留开始日', formatLocalDate(term.members[0].memberFrom), '2026-01-31')
+  eq('会员/配置保留周期', term.members[0].memberPeriod, 'month')
+  // 到期日是推出来的，不该采信配置里可能写错的那一个。
+  eq('会员/配置里到期日按开始日算', formatLocalDate(term.members[0].memberUntil), '2026-02-28')
+  const noTerm = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }] }, 0)
+  check('会员/没填就不造开始日', noTerm.members[0].memberFrom === undefined)
+  const junkTerm = resolvePool({
+    route: 'p',
+    members: [{ provider: 'a', model: 'm', memberFromDate: '2026-02-30', memberPeriod: 'month' }],
+  }, 0)
+  check('会员/不存在的开始日当没填', junkTerm.members[0].memberFrom === undefined)
+  // 老状态文件只有 memberUntil，没有开始日和周期 —— 照样认，不需要迁移脚本。
+  const legacyTerm = resolvePool({
+    route: 'p',
+    members: [{ provider: 'a', model: 'm', memberUntil: '2026-12-31' }],
+  }, 0)
+  eq('会员/老记录只有到期日照样认', formatLocalDate(legacyTerm.members[0].memberUntil), '2026-12-31')
+
+  // 回归：用户实测「点日期框的下一个月直接报错」。
+  // 根因有两层，两边都要堵住：
+  //  ① 日期框的年月日三段没拼完时，浏览器给的是空值 / 半截值；
+  //  ② 旧实现 onChange 立刻发请求，后端把空值当"清空"、把半截值当非法，直接抛。
+  // 现在界面只改草稿、按「存」才提交；后端遇到只填一半的输入安静返回 pending，
+  // 不动存量也不报错。这里把各种中间值逐个喂给后端算法，全部不许炸。
+  for (const partial of ['', '   ', '2026-13', '2026-13-01', '2026-02-30', '0002-01-01', '2026']) {
+    let blew = false
+    let out
+    try { out = memberExpiryFrom(partial, 'month') } catch { blew = true }
+    check(`会员/半截开始日 ${JSON.stringify(partial)} 不报错`, blew === false)
+    check(`会员/半截开始日 ${JSON.stringify(partial)} 不算出日期`, out === undefined)
+  }
+}
+
 // ---------- 3. 号池行为 ----------
 
 /** 造一个假的成员适配器：按脚本返回 chunk 序列。 */
@@ -222,6 +362,10 @@ async function mountPlugin(config, inners, extra = {}) {
 
   const adapters = { ...inners }
   const models = extra.models ?? {}
+  // 服务商在 DSH 里登记的真名。默认跟 id 一样（老断言不受影响）；要验「卡片显示真名」
+  // 才需要造出 id 与 name 不同的场景 —— 真机上两者本来就不一样
+  // （open-design-lili → Opendesign-LILI）。
+  const providerNames = extra.providerNames ?? {}
 
   const ctx = {
     llm: {
@@ -246,7 +390,10 @@ async function mountPlugin(config, inners, extra = {}) {
         }
         return handle
       },
-      listProviders: () => [...registered.keys()].map(id => ({ id, name: id })),
+      // 真机上 listProviders 返回 DSH 里登记的全部服务商（成员那条线也在内），
+      // 不只是本插件注册的池路由。装置里把 adapters 的 key 并进去，才是同一个形状。
+      listProviders: () => [...new Set([...registered.keys(), ...Object.keys(adapters)])]
+        .map(id => ({ id, name: providerNames[id] ?? id })),
       listModels: async (route) => (models[route] ?? []).map(id => ({ id, name: id })),
     },
     logger: {
@@ -273,6 +420,47 @@ async function mountPlugin(config, inners, extra = {}) {
     ctx, logs, tools, statePath, registered, handlers, adapters, models, plugin,
     dispose: () => { for (const fn of disposers) fn() },
   }
+}
+
+// 会员到期跨重启：走真实读盘路径（resolveConfig），验证写进状态文件的日期能读回来。
+// 只测纯函数不够：字段最容易丢在「存了没读回来」和「读了没报给界面」两段。
+{
+  const tmp = mkdtempSync(join(tmpdir(), 'klp-until-'))
+  const statePath = join(tmp, 'state.json')
+  const target = new Date()
+  target.setDate(target.getDate() + 3)
+  const stamp = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')}`
+  const saved = memberExpiry(stamp)
+  // 模拟插件落盘后的状态文件：成员上带 memberUntil 毫秒值。
+  writeFileSync(statePath, JSON.stringify({
+    version: 4,
+    pools: [{
+      route: 'pool',
+      displayName: 'pool',
+      model: 'DeepseekOGM',
+      members: [
+        { label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true, memberUntil: saved },
+        { label: 'b', provider: 'b', model: 'm', keyGroup: 'b', weight: 1, enabled: true },
+      ],
+    }],
+  }), 'utf8')
+  // 按插件启动时的真实入口读回：statePath 在 config 里，pools 从文件来。
+  const reloaded = resolveConfig({ statePath, pools: JSON.parse(readFileSync(statePath, 'utf8')).pools })
+  const a = reloaded.pools[0].members.find(member => member.label === 'a')
+  const b = reloaded.pools[0].members.find(member => member.label === 'b')
+  eq('会员/重启后日期读回', formatLocalDate(a.memberUntil), stamp)
+  eq('会员/重启后剩余天数还准', daysUntil(a.memberUntil, Date.now()), 3)
+  check('会员/没登记的成员读回来仍无字段', b.memberUntil === undefined)
+  // 状态文件里塞了垃圾值，读回时应当当没登记，而不是变成 NaN 参与倒计时。
+  writeFileSync(statePath, JSON.stringify({
+    version: 4,
+    pools: [{ route: 'pool', displayName: 'pool', model: 'DeepseekOGM', members: [
+      { label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true, memberUntil: '坏值' },
+    ] }],
+  }), 'utf8')
+  const junk = resolveConfig({ statePath, pools: JSON.parse(readFileSync(statePath, 'utf8')).pools })
+  check('会员/状态文件里的坏值当没登记', junk.pools[0].members[0].memberUntil === undefined)
+  rmSync(tmp, { recursive: true, force: true })
 }
 
 // 3a. 第一个成员当场失败（没吐 chunk）→ 无缝换到第二个
@@ -1487,7 +1675,40 @@ function effortInner(script, efforts, defaultEffort) {
   return inner
 }
 
-// 4a. 检测成功：清掉「抖动类」冷却，结论 ok，请求压到最低输出
+// 4a-0. 卡片标题要显示服务商真名，不是内部路由 id。
+// 真机上的样子：路由 id 是 open-design-lili，服务商名是 Opendesign-LILI。
+// 用户认的是后者，两个名字对不上他就会问「为什么号池显示的名字和我的服务商不一样」。
+// 但 label 必须继续是路由 id —— 它是操作接口、冷却账本、持久化的稳定键，
+// 换成真名会把已有账本全部打散，所以这里同时钉住两件事：
+// 显示用 providerName，键还是 label。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'open-design-lili', model: 'm' }] },
+    { 'open-design-lili': okInner('pong') },
+    { providerNames: { 'open-design-lili': 'Opendesign-LILI' } },
+  )
+  const { plugin } = mounted
+  eq('快照带上服务商真名', plugin.snapshot('pool')[0].providerName, 'Opendesign-LILI')
+  eq('成员键仍然是路由 id（账本不能被打散）', plugin.snapshot('pool')[0].label, 'open-design-lili')
+
+  // 服务商被删掉之后查不到真名：回落成路由 id，卡片不能出现空标题。
+  const names = plugin.providerNames()
+  eq('providerNames 按路由 id 索引', names.get('open-design-lili'), 'Opendesign-LILI')
+  mounted.dispose()
+}
+
+// 4a-0b. 服务商不在登记表里时（已被删除），真名回落成路由 id。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'ghost', model: 'm' }] },
+    { ghost: okInner('pong') },
+  )
+  const { plugin } = mounted
+  eq('查不到真名时回落成路由 id', plugin.snapshot('pool')[0].providerName, 'ghost')
+  mounted.dispose()
+}
+
+
 {
   const seen = []
   const counting = fakeInner(async function* (options) {
@@ -1540,7 +1761,75 @@ function effortInner(script, efforts, defaultEffort) {
   mounted.dispose()
 }
 
-// 4a-3. 冷却只准延长不准缩短：一次瞬时抖动不能把长期额度冷却改短。
+// 4a-2b. 充值后「刷新额度」：探通了要能解除额度冷却。
+// 4a-2 卡住的是「检测不许解额度冷却」，那条规则不能破；但用户给号充了钱、
+// 额度确实回来了，插件没有任何别的办法知道这件事，只能靠一条显式路径去重新验证。
+// 这里钉住三件事：releaseQuota 真的解封、没通时不清、默认仍然不解封。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: '429: weekly usage quota exceeded, reset at 2026-12-07 00:00:00 +0800 CST',
+  })
+  eq('先造出额度冷却', plugin.snapshot('pool')[0].cooling, true)
+
+  const refreshed = await plugin.refreshQuota('pool')
+  eq('刷新额度只挑在额度冷却里的成员', refreshed.results.length, 1)
+  eq('刷新额度回报探通', refreshed.results[0].status, 'ok')
+  eq('探通的进了 released', refreshed.released.join(','), 'a')
+  eq('没有没恢复的', refreshed.kept.length, 0)
+  eq('刷新额度后额度冷却解除了', plugin.snapshot('pool')[0].cooling, false)
+  mounted.dispose()
+}
+
+// 4a-2c. 刷新额度不许盲清：探不通就留着冷却，按上游新给的时刻续。
+// 这是「刷新额度」和「清冷却」的关键差别。盲清会把一个真没额度的号塞回轮转，
+// 正式请求一连上又 429，整轮白撞 —— 正是用户明确否定过的做法。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', 'quota exceeded, reset at 2026-12-21 00:00:00 +0800') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: '429: weekly usage quota exceeded, reset at 2026-12-07 00:00:00 +0800 CST',
+  })
+
+  const refreshed = await plugin.refreshQuota('pool')
+  eq('探不通时不算 released', refreshed.released.length, 0)
+  eq('探不通的进 kept', refreshed.kept.join(','), 'a')
+  eq('探不通后仍在冷却', plugin.snapshot('pool')[0].cooling, true)
+  mounted.dispose()
+}
+
+// 4a-2d. 没有在额度冷却里的成员时，刷新额度不去白烧额度。
+// 全池都好好的，点一下「刷新额度」不该真发一堆请求。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: okInner('pong'), b: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const idle = await plugin.refreshQuota('pool')
+  eq('都在跑的时候刷新额度不挑人', idle.results.length, 0)
+
+  // 点名指定时不看冷却状态，照样探（界面单卡上的按钮走这条）。
+  const named = await plugin.refreshQuota('pool', ['b'])
+  eq('点名时只探点到的那个', named.results.length, 1)
+  eq('点名探的就是 b', named.results[0].label, 'b')
+  mounted.dispose()
+}
+
+
 // 真机上发生过：周额度冷却到 7 号，一次 30 秒超时把它覆盖成「半分钟后可用」，
 // 成员被放回轮转，正式请求连上又是 429。
 {

@@ -498,6 +498,132 @@ function asPositiveNumber(value, fallback) {
 }
 
 /**
+ * 把用户填的「会员到期」规范化成一个毫秒时间戳。
+ *
+ * 为什么要专门做一层：界面上的输入框给人填日期，写进去的必须能跨重启、
+ * 能直接算倒计时，还得挡住手滑填进来的垃圾（"月底"、"2026-13-45"）。
+ * 认三种写法：
+ *  - `yyyy-mm-dd`：按**本地日期**当天 23:59:59.999 算 —— 人说的"到期日"
+ *    指的是那一天还能用，不是那天零点就断。
+ *  - 完整 ISO 时间戳（带 Z 或偏移）：按它自己说的时刻算。
+ *  - 毫秒数：直接收。
+ * 认不出来的返回 undefined，等于没登记，界面就不显示这一条。
+ */
+export function memberExpiry(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text.length === 0) return undefined
+  // 纯日期：按当地那一天的最后一毫秒。
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(text)
+  if (day !== null) {
+    const [, y, m, d] = day
+    const parsed = new Date(Number(y), Number(m) - 1, Number(d), 23, 59, 59, 999)
+    // 挡掉 2026-13-45 这类会被 Date 悄悄滚到下个月的写法。
+    if (parsed.getFullYear() !== Number(y) || parsed.getMonth() !== Number(m) - 1 || parsed.getDate() !== Number(d)) {
+      return undefined
+    }
+    return parsed.getTime()
+  }
+  // 完整时间戳 / 毫秒数字符串。
+  const numeric = Number(text)
+  if (Number.isFinite(numeric) && numeric > 0) return numeric
+  const at = Date.parse(text)
+  return Number.isFinite(at) && at > 0 ? at : undefined
+}
+
+/** 毫秒时间戳 → 当地 `yyyy-mm-dd`，给界面直接显示，不让前端再猜时区。 */
+export function formatLocalDate(ms) {
+  const date = new Date(ms)
+  const pad = value => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+/** 会员周期：一个月或一年。别的值一律不认，免得存进一个算不出结果的周期。 */
+export const MEMBER_PERIODS = ['month', 'year']
+
+/** 周期写法的归一：认 `month`/`1m`/月 和 `year`/`1y`/年，别的一律 undefined。 */
+export function memberPeriod(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim().toLowerCase()
+  if (text === 'month' || text === '1m' || text === '月' || text === '1个月') return 'month'
+  if (text === 'year' || text === '1y' || text === '年' || text === '1年') return 'year'
+  return undefined
+}
+
+/**
+ * 从「会员开始日 + 周期」算出到期日。
+ *
+ * 关键是月末要**夹住**而不是滚过去：1 月 31 日买一个月，到期是 2 月 28 日（闰年 29 日），
+ * 不能算成 3 月 3 日 —— JavaScript 的 `setMonth` 会把溢出的日期顺延到下个月，
+ * 那是"31 号往后数 31 天"的算法，跟人对"一个月会员"的理解不一样，还会白送两天。
+ *
+ * 返回当天 23:59:59.999：人说的"到期日"是那天还能用。
+ * 开始日都认不出来就返回 undefined，等于没登记。
+ */
+export function memberExpiryFrom(startValue, period) {
+  const span = memberPeriod(period)
+  if (span === undefined) return undefined
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(String(startValue ?? '').trim())
+  if (day === null) return undefined
+  const [, y, m, d] = day
+  const year = Number(y)
+  const month = Number(m) - 1
+  const date = Number(d)
+  // 先挡掉本身就不存在的开始日（2026-13-45、2026-02-30）。
+  const start = new Date(year, month, date, 0, 0, 0, 0)
+  if (start.getFullYear() !== year || start.getMonth() !== month || start.getDate() !== date) return undefined
+  const addYears = span === 'year' ? 1 : 0
+  const addMonths = span === 'month' ? 1 : 0
+  const targetYear = year + addYears
+  const targetMonth = month + addMonths
+  // 目标月有几天：下个月第 0 天 = 本月最后一天。
+  const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate()
+  const targetDay = Math.min(date, lastDay)
+  return new Date(targetYear, targetMonth, targetDay, 23, 59, 59, 999).getTime()
+}
+
+/**
+ * 还剩几个整天（按当地自然日算）。
+ *
+ * 不能直接拿毫秒差除以 86400000：那样「今天 23:59 到期」在下午就显示 0 天，
+ * 而用户理解的「还有 0 天」是今天最后一天。所以两边都先归到各自当地零点再相减，
+ * 今天到期 = 0，明天到期 = 1，昨天到期 = -1。
+ */
+export function daysUntil(untilMs, nowMs) {
+  const startOfDay = ms => new Date(ms).setHours(0, 0, 0, 0)
+  const from = startOfDay(nowMs)
+  const to = startOfDay(untilMs)
+  return Math.round((to - from) / 86400000)
+}
+
+/**
+ * 从一个成员记录里取出会员相关字段，统一成内存里那一份形状。
+ *
+ * 三个字段的关系：`memberFrom`（开始日，毫秒）+ `memberPeriod`（month|year）
+ * → 推出 `memberUntil`（到期日，毫秒）。只要前两个齐全，就以推出来的为准，
+ * 不采信记录里那个可能是旧算法留下的 `memberUntil` —— 两个字段打架时，
+ * 必须有一个确定的赢家，否则界面上会出现「剩 3 天」和「12-31 到期」对不上。
+ *
+ * 老状态文件只存了 `memberUntil`（那时还没有开始日和周期），照收，只是没法回显
+ * 「哪天起、买了多久」。这也让升级不需要迁移脚本。
+ */
+function memberFieldsOf(record) {
+  if (record === null || typeof record !== 'object') return {}
+  const period = memberPeriod(record.memberPeriod)
+  // 两种来源都认：状态文件里存的是毫秒 `memberFrom`，手写配置里更自然是
+  // `memberFromDate: '2026-01-31'`。memberExpiry 两种都吃得下。
+  const from = memberExpiry(record.memberFrom ?? record.memberFromDate)
+  if (from !== undefined && period !== undefined) {
+    const until = memberExpiryFrom(formatLocalDate(from), period)
+    if (until !== undefined) {
+      return { memberFrom: from, memberPeriod: period, memberUntil: until }
+    }
+  }
+  const legacy = memberExpiry(record.memberUntil)
+  return legacy === undefined ? {} : { memberUntil: legacy }
+}
+/**
  * 上游在错误里给出"什么时候恢复"的几种写法。
  *
  * 时区偏移必须一起吞进捕获组：豆包这类上游写的是
@@ -597,6 +723,10 @@ export function resolvePool(raw, index, takenRoutes = new Set()) {
       reasoningEffort: entry.reasoningEffort,
       weight: asPositiveNumber(entry.weight, 1),
       enabled: entry.enabled !== false,
+      // 会员：存「从哪天开始 + 买了多久」这两个买的时候就知道的事实，
+      // 到期日是推出来的。另外仍接受直接给 memberUntil（老状态文件里就是它），
+      // 但只要有开始日和周期，就以推出来的为准 —— 免得两个字段互相打脸。
+      ...memberFieldsOf(entry),
     }
   })
 
@@ -984,6 +1114,7 @@ function poolRecord(pool, order) {
       ...(member.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort }),
       weight: member.weight,
       enabled: member.enabled !== false,
+      ...memberFieldsOf(member),
     })),
   }
 }
@@ -1004,6 +1135,7 @@ function poolFromRecord(record) {
       ...(member?.reasoningEffort === undefined ? {} : { reasoningEffort: member.reasoningEffort }),
       weight: asPositiveNumber(member?.weight, 1),
       enabled: member?.enabled !== false,
+      ...memberFieldsOf(member),
     })).filter(member => member.provider.length > 0 && member.model.length > 0),
   }
 }
@@ -2324,14 +2456,14 @@ export function apply(ctx, rawConfig = {}) {
 
       const running = { status: 'running', at: now }
       probeState.set(key, running)
-      probeInflight.set(key, Promise.resolve().then(() => plugin.runProbe(pool, member, key, now)))
+      probeInflight.set(key, Promise.resolve().then(() => plugin.runProbe(pool, member, key, now, options)))
       try {
         return await probeInflight.get(key)
       } finally {
         probeInflight.delete(key)
       }
     },
-    async runProbe(pool, member, key, startedAt) {
+    async runProbe(pool, member, key, startedAt, options = {}) {
       const inner = plugin.innerFor(member.provider)
       const finish = (result) => {
         const record = { at: Date.now(), ...result }
@@ -2403,10 +2535,14 @@ export function apply(ctx, rawConfig = {}) {
       const elapsedMs = Date.now() - startedAt
       if (failure === undefined && sawFinish) {
         // 正常结束说明链路、鉴权、推理都通，可以清掉「抖动类」冷却让它回到轮转。
-        // 但额度类冷却不清：探针是极小请求，能穿过去不等于正式请求也能穿过去。
+        // 但额度类冷却默认不清：探针是极小请求，能穿过去不等于正式请求也能穿过去。
         // doubao 上实测过 —— 周额度耗尽后探针照样拿到 117 字正常应答，正式请求
         // 仍然 429。清了就等于把一个用不了的成员放回调度，整轮又要卡住。
-        plugin.markHealthy(pool, member, { keepQuota: true })
+        //
+        // 但「我刚给这个号充了钱」是另一种情况：额度确实回来了，用户就是要它立刻
+        // 参与调度，没有别的办法让插件知道。所以「刷新额度」那条路径显式传
+        // releaseQuota: true，才把额度类冷却一起清掉。普通「检测」永远走默认值。
+        plugin.markHealthy(pool, member, { keepQuota: options.releaseQuota !== true })
         const sample = (text.length > 0 ? text : reasoning).slice(0, 24)
         // 推理验证：发了档位却一点思考内容都没回来 → 上游收下了档位但没真按思考
         // 模式跑。这不影响连通性（照样算健康、清抖动冷却），但必须如实告诉用户，
@@ -2448,11 +2584,37 @@ export function apply(ctx, rawConfig = {}) {
       if (record.status !== 'running' && Date.now() - record.at > PROBE_RESULT_TTL_MS) return undefined
       return record
     },
+    /**
+     * 服务商在 DSH 里登记的真名，按路由 id 索引。
+     *
+     * 号池内部一直拿路由 id 当成员的 label（`open-design-lili`），因为它是稳定的键：
+     * 操作接口、冷却账本、持久化都靠它定位。但人看卡片要的是服务商名
+     * （`Opendesign-LILI`）—— 两个名字对不上，用户就会问「为什么号池显示的名字和
+     * 我的服务商不一样」。所以显示归显示：这里把真名单独查出来给界面用，label
+     * 仍然是键，一个字都不动，免得把已有账本和操作全打散。
+     *
+     * 查不到（服务商已被删、拓扑还没稳定）就回落成路由 id，绝不让卡片出现空名字。
+     */
+    providerNames() {
+      const map = new Map()
+      try {
+        for (const info of ctx.llm.listProviders()) {
+          const id = typeof info?.id === 'string' ? info.id : ''
+          if (id.length === 0) continue
+          map.set(id, typeof info?.name === 'string' && info.name.length > 0 ? info.name : id)
+        }
+      } catch {
+        // 拓扑还没就绪：给空表，下面逐个回落成路由 id，比让整个快照抛错强。
+      }
+      return map
+    },
     /** 一个池的成员快照。 */
     snapshot(route) {
       const pool = poolOf(route)
       if (pool === undefined) return []
       const now = Date.now()
+      // 一次快照只查一遍服务商名单，不要每个成员查一次。
+      const names = plugin.providerNames()
       return pool.members.map((member, index) => {
         const group = groupKeyOf(pool, member)
         const entry = state.groups[group] ?? {}
@@ -2463,6 +2625,10 @@ export function apply(ctx, rawConfig = {}) {
           label: member.label,
           provider: member.provider,
           model: member.model,
+          // 服务商真名：界面拿它当卡片标题，label 只当内部键和服务商已被删时的兜底。
+          // 删掉的服务商查不到真名，这里回落成路由 id —— 卡片照样有名字，只是
+          // 悬停里会写明它已经被删除。
+          providerName: names.get(member.provider) ?? member.provider,
           enabled: member.enabled !== false,
           keyGroup: member.keyGroup,
           // 优先级：1 最优先，数值越小越先被派。它就是成员在池里的位置 + 1 ——
@@ -2508,6 +2674,22 @@ export function apply(ctx, rawConfig = {}) {
           : (Array.isArray(capacity.reasoning?.efforts) ? 'declared' : 'undeclared')
         const probe = plugin.probeResult(pool, member)
         if (probe !== undefined) row.probe = probe
+        // 会员到期：只把"登记了哪天到期"和"还剩几天"报给界面，界面不自己算时间。
+        // memberUntil 是登记值，memberDaysLeft 已经按当地自然日折算成整天数 ——
+        // 今天到期算 0，过期是负数，界面直接判 <= 0 就能标红。
+        if (typeof member.memberUntil === 'number' && member.memberUntil > 0) {
+          row.memberUntil = member.memberUntil
+          row.memberUntilDate = formatLocalDate(member.memberUntil)
+          row.memberDaysLeft = daysUntil(member.memberUntil, now)
+          // 登记依据：从哪天开始、买了多久。界面用它回显「2026-01-01 起 · 一个月」，
+          // 用户改周期时也知道现在是按什么算的。
+          if (typeof member.memberFrom === 'number' && member.memberFrom > 0) {
+            row.memberFromDate = formatLocalDate(member.memberFrom)
+          }
+          if (memberPeriod(member.memberPeriod) !== undefined) {
+            row.memberPeriod = memberPeriod(member.memberPeriod)
+          }
+        }
         // 用量：累计 token、今日 token、失败原因分布、最近 24 小时直方、最近一次
         // 的速度与首字延迟。没跑过就不给字段，界面据此显示 —，不写 0。
         const stats = entry.stats === undefined ? undefined : normalizeStats(entry.stats)
@@ -2667,6 +2849,61 @@ export function apply(ctx, rawConfig = {}) {
       }
       writeState(true)
       return cleared
+    },
+    /**
+     * 刷新额度：给号充了钱之后，让插件重新认一次额度，而不是干等冷却到期。
+     *
+     * 为什么不直接清冷却就完事：上游报「额度用尽」时给的恢复时刻可能是几天后，
+     * 而用户刚充了钱、现在就能用。但反过来，盲目清冷却会让一个真没额度的号被
+     * 塞回调度，正式请求一连上又 429，整轮白撞一次 —— 这正是半开机制要防的事。
+     *
+     * 所以这里走「先验证、再解封」：对每个目标成员真发一句最小请求，
+     *   - 通了 → 连同额度类冷却一起清掉（releaseQuota），它立刻回到轮转；
+     *   - 没通 → 不清，按上游这次新报的恢复时刻续冷（比原来的更准）。
+     * 结果逐个回报，界面能说清「哪个回来了、哪个还没」。
+     *
+     * 默认只捞「正在额度冷却里」的成员：它们才是充值的目标；其余成员本来就在跑，
+     * 再探一遍只是白烧额度。labels 显式指定时不看冷却状态，照样探。
+     */
+    async refreshQuota(route, labels) {
+      const wanted = Array.isArray(labels) ? labels.filter(item => typeof item === 'string' && item.length > 0) : []
+      const targets = route === undefined ? pools : pools.filter(pool => pool.route === route)
+      const jobs = []
+      for (const pool of targets) {
+        for (const member of pool.members) {
+          const picked = wanted.length > 0
+            && (wanted.includes(member.label) || wanted.includes(member.provider) || wanted.includes(member.keyGroup))
+          if (wanted.length > 0 && !picked) continue
+          if (member.enabled === false) continue
+          if (plugin.innerFor(member.provider) === undefined) continue
+          if (wanted.length === 0) {
+            // 没点名就只捞在额度类冷却里的：别的成员没有可"刷"的东西。
+            const entry = state.groups[groupKeyOf(pool, member)] ?? {}
+            const blockedUntil = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
+            if (blockedUntil <= Date.now() || !QUOTA_KINDS.has(entry.kind)) continue
+          }
+          jobs.push((async () => {
+            const result = await plugin.probeMember(pool, member, { force: true, releaseQuota: true })
+            return {
+              pool: pool.route,
+              label: member.label,
+              providerName: plugin.providerNames().get(member.provider) ?? member.provider,
+              status: result?.status ?? 'unknown',
+              ...(result?.kind === undefined ? {} : { kind: result.kind }),
+              ...(result?.elapsedMs === undefined ? {} : { elapsedMs: result.elapsedMs }),
+              ...(result?.reasoning === undefined ? {} : { reasoning: result.reasoning }),
+              ...(typeof result?.message === 'string' && result.message.length > 0 ? { message: result.message } : {}),
+            }
+          })())
+        }
+      }
+      const results = await Promise.allSettled(jobs)
+      const rows = results.map(item => (item.status === 'fulfilled'
+        ? item.value
+        : { status: 'error', message: String(item.reason?.message ?? item.reason) }))
+      const released = rows.filter(row => row.status === 'ok').map(row => row.label)
+      const kept = rows.filter(row => row.status !== 'ok').map(row => row.label)
+      return { results: rows, released, kept }
     },
   }
 
@@ -3007,6 +3244,101 @@ export function apply(ctx, rawConfig = {}) {
       member.weight = clean
       persist()
       return { route, label, weight: clean }
+    },
+    /**
+     * 登记某个成员的会员到期日；传 null / 空串 = 清掉登记。
+     *
+     * 这是纯登记，不影响调度：一个号会员到期了，上游自然会在请求上拒它，
+     * 冷却机制会接住。这里只负责让用户在界面上提前看到「还剩 3 天」，
+     * 有机会在断供之前把续费办好。所以到期后**不自动停用成员** ——
+     * 自作主张停掉一个可能已经续过费的号，比多试一次失败更亏。
+     */
+    setMemberUntil(route, label, until) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const member = pool.members.find(item => item.label === label)
+      if (member === undefined) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const cleared = until === null || until === undefined || (typeof until === 'string' && until.trim().length === 0)
+      if (cleared) {
+        delete member.memberUntil
+        delete member.memberFrom
+        delete member.memberPeriod
+        persist()
+        return { route, label, memberUntil: null }
+      }
+      const parsed = memberExpiry(until)
+      if (parsed === undefined) {
+        throw new Error(`到期日要写成 2026-12-31 这种日期，收到的是 ${String(until)}`)
+      }
+      member.memberUntil = parsed
+      delete member.memberFrom
+      delete member.memberPeriod
+      persist()
+      return {
+        route,
+        label,
+        memberUntil: parsed,
+        memberUntilDate: formatLocalDate(parsed),
+        memberDaysLeft: daysUntil(parsed, Date.now()),
+      }
+    },
+    /**
+     * 登记会员「开始日 + 周期」，到期日由插件算。
+     *
+     * 为什么不让用户直接填到期日：填到期日要先自己心算"今天买的年费到哪天"，
+     * 算错一天就看着假数字做决定。填开始日和周期是买的时候手上就有的两个事实，
+     * 到期日是推导出来的，不该要人算。
+     *
+     * 只填了一半（日期框的年月日还没选完、或周期没选）就**不动存量**，安静返回
+     * `pending` —— 界面上正在填的人不该被一个中间态打成报错。这是之前那个
+     * 「点月份箭头就弹错」的根因：日期框三段没拼完就把空值发过来了。
+     */
+    setMemberTerm(route, label, startValue, periodValue) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      const member = pool.members.find(item => item.label === label)
+      if (member === undefined) throw new Error(`号池 "${route}" 里没有成员 "${label}"`)
+      const blank = value => value === null || value === undefined || (typeof value === 'string' && value.trim().length === 0)
+      const blankStart = blank(startValue)
+      const blankPeriod = blank(periodValue)
+      // 两个都空 = 取消登记。
+      if (blankStart && blankPeriod) {
+        delete member.memberFrom
+        delete member.memberPeriod
+        delete member.memberUntil
+        persist()
+        return { route, label, memberUntil: null, memberFromDate: null, memberPeriod: null }
+      }
+      // 只空一个 = 还没填完。不动存量，也不报错。
+      if (blankStart || blankPeriod) {
+        return { route, label, pending: true, memberUntil: member.memberUntil ?? null }
+      }
+      const startDay = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(String(startValue).trim())
+      if (startDay === null) {
+        throw new Error(`会员开始日要写成 2026-12-31 这种日期，收到的是 ${String(startValue)}`)
+      }
+      const span = memberPeriod(periodValue)
+      if (span === undefined) {
+        throw new Error(`会员周期只有「一个月」和「一年」两种，收到的是 ${String(periodValue)}`)
+      }
+      const parsed = memberExpiryFrom(startValue, span)
+      if (parsed === undefined) {
+        throw new Error(`会员开始日 ${String(startValue)} 不是一个存在的日期`)
+      }
+      member.memberFrom = new Date(Number(startDay[1]), Number(startDay[2]) - 1, Number(startDay[3]), 0, 0, 0, 0).getTime()
+      member.memberPeriod = span
+      member.memberUntil = parsed
+      persist()
+      return {
+        route,
+        label,
+        memberFrom: member.memberFrom,
+        memberFromDate: formatLocalDate(member.memberFrom),
+        memberPeriod: span,
+        memberUntil: parsed,
+        memberUntilDate: formatLocalDate(parsed),
+        memberDaysLeft: daysUntil(parsed, Date.now()),
+      }
     },
     /** 把服务商已经被删掉的成员一次性清出去。 */
     pruneDead(route) {
@@ -3529,6 +3861,9 @@ export function apply(ctx, rawConfig = {}) {
         case '/api/member/weight':
           sendJson(res, 200, { ok: true, result: ops.setMemberWeight(String(body.route ?? ''), String(body.label ?? ''), body.weight) })
           return
+        case '/api/member/until':
+          sendJson(res, 200, { ok: true, result: ops.setMemberTerm(String(body.route ?? ''), String(body.label ?? ''), body.memberFromDate, body.memberPeriod) })
+          return
         case '/api/member/priority':
           sendJson(res, 200, { ok: true, result: ops.setMemberPriority(String(body.route ?? ''), String(body.label ?? ''), body.priority) })
           return
@@ -3556,6 +3891,14 @@ export function apply(ctx, rawConfig = {}) {
           const route = typeof body.route === 'string' && body.route.length > 0 ? body.route : undefined
           const cleared = plugin.reset(route, body.labels)
           sendJson(res, 200, { ok: true, result: { cleared } })
+          return
+        }
+        // 「刷新额度」：给号充了钱之后，先真发一句最小请求验证，通了才解除额度冷却。
+        // 和 /api/reset 的区别是它不盲清 —— 没通的号继续等上游给的恢复时刻。
+        case '/api/refresh-quota': {
+          const route = typeof body.route === 'string' && body.route.length > 0 ? body.route : undefined
+          const result = await plugin.refreshQuota(route, body.labels)
+          sendJson(res, 200, { ok: true, result })
           return
         }
         case '/api/update/check': {

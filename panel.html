@@ -225,17 +225,94 @@
   .member-who { flex: 1; min-width: 0; }
   .member-name { flex: 1; min-width: 0; font-size: 13px; line-height: 19px; }
   .member-state { flex: none; text-align: right; white-space: nowrap; }
-  .member-ops {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: auto;
-    padding-top: 6px;
-    border-top: .5px solid var(--line-weak);
-  }
+  .member-ops { display: none; }
+  /* 会员编辑条从隐藏区里移出来时必须能看见：它自己占一行，不靠 .member-ops。 */
+  .member > .until-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .member-menu { position: fixed; z-index: 50; min-width: 190px; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); box-shadow: 0 10px 28px color-mix(in srgb,var(--ink) 22%,transparent); }
+  .member-menu-title { padding: 6px 8px; color: var(--ink3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .member-menu .acts { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px 2px 2px; }
+  .member-menu .row { display: flex; align-items: center; gap: 6px; padding: 4px 2px; }
+  .member-menu input, .member-menu select { max-width: 150px; }
   /* 抓在输入框、下拉、按钮上时不启动拖拽，保证这些控件照常使用。 */
   .card input, .card select, .card button, .card a { cursor: auto; }
+  /* 会员到期：原生日期框，空着 = 没登记；快到期/已过期才染色。 */
+  .until {
+    flex: none;
+    height: 26px;
+    padding: 0 4px;
+    width: 118px;
+    border: 1px solid var(--line);
+    border-radius: var(--r2);
+    background: var(--card);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    outline: none;
+  }
+  .until:focus-visible { border-color: var(--accent); }
+  .until.until-soon { border-color: var(--warn-ink); color: var(--warn-ink); }
+  .until.until-over { border-color: var(--bad); color: var(--bad); }
+  .until-wrap { display: flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
+  .until-tag { flex: none; font-size: 11.5px; line-height: 16px; white-space: nowrap; }
+  /* 收起态：一颗文字按钮，跟「检测/停用」排同一行，不额外占一行高度。 */
+  .until-btn {
+    flex: none;
+    height: 26px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--r2);
+    background: transparent;
+    color: var(--ink3);
+    font-family: inherit;
+    font-size: 11.5px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .until-btn:hover { background: var(--hover); color: var(--ink); }
+  .until-x {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: var(--r2);
+    background: transparent;
+    color: var(--ink3);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .until-x:hover { background: var(--hover); color: var(--ink); }
+  /* 周期下拉与「存」，跟日期框同一行、同高度。 */
+  .until-sel {
+    flex: none;
+    height: 26px;
+    padding: 0 4px;
+    border: 1px solid var(--line);
+    border-radius: var(--r2);
+    background: transparent;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 11.5px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .until-ok {
+    flex: none;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--accent);
+    border-radius: var(--r2);
+    background: var(--accent);
+    color: #fff;
+    font-family: inherit;
+    font-size: 11.5px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .until-ok:disabled { opacity: .45; cursor: default; }
   .mono { font-family: var(--mono); font-size: 11.5px; line-height: 16px; color: var(--ink3); word-break: break-word; }
   .cell { font-size: 13px; line-height: 19px; color: var(--ink); word-break: break-word; overflow-wrap: anywhere; }
   /* 长内容按两行截断，鼠标悬停看全文：不靠横向拉宽表格换可读性。 */
@@ -482,12 +559,14 @@ let updateBusy = null
 function paintUpdate() {
   const bar = $('up')
   if (updateInfo === null) { bar.hidden = true; return }
-  bar.hidden = false
   const running = updateInfo.runningVersion
   const installed = updateInfo.installedVersion
   const check = updateInfo.lastCheck
   const newer = check && check.ok === true && check.newer === true
   const pending = updateInfo.pendingRestart === true
+  // 只在有新版或装完待重启时露出来；平时整条收掉，不占版面。
+  bar.hidden = !(newer || pending)
+  if (bar.hidden) return
   const ink = $('up-ink')
   ink.textContent = ''
   ink.append(document.createTextNode('号池插件 '))
@@ -537,11 +616,10 @@ $('up-check').addEventListener('click', async () => {
     const data = await api('/api/update/check', {})
     updateInfo = data.update ?? null
     const result = data.result ?? {}
-    if (result.ok !== true) updateNotice = { tone: 'bad', text: result.error || '检查更新失败' }
-    else if (result.newer === true) updateNotice = { tone: 'info', text: `有新版本 ${result.latestVersion}` }
-    else updateNotice = { tone: 'ok', text: '已经是最新版' }
-  } catch (error) {
-    updateNotice = { tone: 'bad', text: error.message }
+    if (result.ok === true && result.newer === true) updateNotice = { tone: 'info', text: `有新版本 ${result.latestVersion}` }
+    else updateNotice = null
+  } catch (_error) {
+    updateNotice = null
   } finally {
     updateBusy = null
     paintUpdate()
@@ -572,7 +650,8 @@ $('up-install').addEventListener('click', async () => {
     }
     toast('更新完成，重启 DS Bot 后生效')
   } catch (error) {
-    updateNotice = { tone: 'bad', text: error.message }
+    toast(error.message, true)
+    updateNotice = null
   } finally {
     updateBusy = null
     paintUpdate()
@@ -918,6 +997,15 @@ function capacityText(member) {
 const openState = new Map()
 /** 哪个池卡片头的「⋯」是展开的。同一时刻只开一个。 */
 const menuState = new Map()
+/** 哪些成员的「会员」编辑条是展开的。默认收起，只显示一行小字。 */
+const untilOpen = new Map()
+/** 展开中那一条的草稿（开始日 + 周期）。按「存」才提交，改一处不发一次请求。 */
+const untilDraft = new Map()
+let memberMenu = null
+const closeMemberMenu = () => { memberMenu = null; document.querySelector('.member-menu')?.remove() }
+document.addEventListener('mousedown', event => { if (!event.target.closest('.member-menu')) closeMemberMenu() })
+document.addEventListener('scroll', closeMemberMenu, true)
+document.addEventListener('keydown', event => { if (event.key === 'Escape') closeMemberMenu() })
 
 /** 一份统计（成员或池级）折算成界面要的几样数；全空返回 null。 */
 function figures(usage) {
@@ -1224,6 +1312,28 @@ function renderPool(pool, index, total) {
           },
         }),
         el('button', {
+          text: '刷新额度', title: '给号充了钱之后点它：把池里所有在额度冷却中的成员逐个真发一句最小请求验证，通了的立刻回轮转，没通的按上游新给的恢复时刻继续等（不会盲清）',
+          onclick: async (event) => {
+            const button = event.currentTarget
+            button.disabled = true
+            button.textContent = '刷新中'
+            try {
+              const data = await api('/api/refresh-quota', { route: pool.route })
+              const released = (data.result && data.result.released) || []
+              const kept = (data.result && data.result.kept) || []
+              toast(kept.length === 0
+                ? `额度已恢复：${released.length} 个回到轮转`
+                : `回来 ${released.length} 个，还差 ${kept.length} 个：${kept.join('、')}`, kept.length > 0)
+              await loadState()
+            } catch (e) {
+              toast(e.message, true)
+            } finally {
+              button.disabled = false
+              button.textContent = '刷新额度'
+            }
+          },
+        }),
+        el('button', {
           text: '清冷却', title: '把这个池里所有成员立刻放回调度',
           onclick: async () => {
             try {
@@ -1404,6 +1514,108 @@ function renderPool(pool, index, total) {
       return select
     })()
 
+    // 会员：登记「从哪天开始 + 买了多久」，到期日由插件算。
+    // 自动查不可行：插件按设计不读密钥，DSH 的 listProviders() 只给 {id,name}，
+    // 拿不到每家上游的 baseURL，会员接口也没有统一形状。空着 = 不登记。
+    // 为什么不让人填到期日：买的时候手上只有"哪天开始、买了多久"，到期日要心算。
+    // 为什么不边填边发：日期框有年月日三段，点月份箭头那一刻值还没拼完，发出去只能报错。
+    const untilControl = (() => {
+      const daysLeft = typeof member.memberDaysLeft === 'number' ? member.memberDaysLeft : null
+      const untilDate = typeof member.memberUntilDate === 'string' ? member.memberUntilDate : ''
+      const fromDate = typeof member.memberFromDate === 'string' ? member.memberFromDate : ''
+      const periodNow = typeof member.memberPeriod === 'string' ? member.memberPeriod : 'month'
+      const periodText = periodNow === 'year' ? '一年' : '一个月'
+      const tone = daysLeft === null ? '' : daysLeft < 0 ? ' until-over' : daysLeft <= 7 ? ' until-soon' : ''
+      const hint = daysLeft === null
+        ? '登记这个号的会员开始日和周期，卡片会算还剩几天。空着等于不登记。'
+        : daysLeft < 0
+          ? `会员已过期 ${Math.abs(daysLeft)} 天（${untilDate} 到期，${fromDate} 起 · ${periodText}）。点开可改。`
+          : daysLeft === 0
+            ? `会员今天（${untilDate}）到期（${fromDate} 起 · ${periodText}）。`
+            : `会员还剩 ${daysLeft} 天（${untilDate} 到期，${fromDate} 起 · ${periodText}）。`
+      const open = untilOpen.get(member.label) === true
+      // 收起态只占一颗小按钮，跟检测/停用同排；点开才出开始日 + 周期。
+      if (!open) {
+        const label = daysLeft === null
+          ? '＋ 会员'
+          : daysLeft < 0
+            ? `会员已过期 ${Math.abs(daysLeft)} 天`
+            : daysLeft === 0 ? '会员今天到期' : `会员剩 ${daysLeft} 天`
+        const cls = `until-btn${daysLeft !== null && daysLeft < 0 ? ' tone-bad' : daysLeft !== null && daysLeft <= 7 ? ' tone-warn' : ''}`
+        return el('button', {
+          class: cls,
+          text: label,
+          title: `${hint}\n点一下改`,
+          onclick: () => {
+            untilDraft.set(member.label, { from: fromDate, period: periodNow })
+            untilOpen.set(member.label, true)
+            loadState()
+          },
+        })
+      }
+      const draft = untilDraft.get(member.label) ?? { from: fromDate, period: periodNow }
+      const input = el('input', {
+        type: 'date',
+        class: `until${tone}`,
+        'aria-label': `${member.label} 的会员开始日`,
+        title: '会员是从哪天开始的',
+      })
+      input.value = draft.from
+      // 只改本地草稿，不发请求 —— 三段还没拼完时发出去必然报错。
+      input.addEventListener('input', () => {
+        draft.from = input.value
+        ok.disabled = draft.from.trim() === ''
+      })
+      const sel = el('select', {
+        class: 'until-sel',
+        'aria-label': `${member.label} 的会员周期`,
+        title: '买了多久',
+      }, [
+        el('option', { value: 'month', text: '一个月' }),
+        el('option', { value: 'year', text: '一年' }),
+      ])
+      sel.value = draft.period
+      sel.addEventListener('change', () => { draft.period = sel.value })
+      const close = () => {
+        untilOpen.set(member.label, false)
+        untilDraft.delete(member.label)
+        loadState()
+      }
+      const ok = el('button', {
+        class: 'until-ok',
+        text: '存',
+        title: '保存',
+        onclick: async () => {
+          if (draft.from.trim() === '') return
+          ok.disabled = true
+          try {
+            await api('/api/member/until', {
+              route: pool.route,
+              label: member.label,
+              memberFromDate: draft.from.trim(),
+              memberPeriod: draft.period,
+            })
+            close()
+          } catch (e) {
+            ok.disabled = false
+            toast(e.message, true)
+          }
+        },
+      })
+      ok.disabled = draft.from.trim() === ''
+      return el('div', { class: 'until-wrap' }, [
+        input,
+        sel,
+        ok,
+        el('button', {
+          class: 'until-x',
+          text: '×',
+          title: '收起',
+          onclick: close,
+        }),
+      ])
+    })()
+
     const actions = el('div', { class: 'acts' }, [
       el('button', {
         text: '检测',
@@ -1419,6 +1631,30 @@ function renderPool(pool, index, total) {
             toast(e.message, true)
             button.disabled = false
             button.textContent = '检测'
+          }
+        },
+      }),
+      // 充值后专用：检测只清抖动类冷却，额度类一律保留（探针能穿过额度限制，
+      // 不代表正式请求也能）。这里探通了会连额度冷却一起解除。
+      el('button', {
+        text: '刷新额度',
+        title: '给这个号充了钱、想立刻恢复使用时点它：真发一句最小请求验证额度，通了就解除额度冷却回到轮转；没通就按上游新给的恢复时刻继续等，不会盲清',
+        onclick: async (event) => {
+          const button = event.currentTarget
+          button.disabled = true
+          button.textContent = '刷新中'
+          try {
+            const data = await api('/api/refresh-quota', { route: pool.route, labels: [member.label] })
+            const row = ((data && data.result && data.result.results) || []).find(item => item.label === member.label)
+            if (row === undefined) toast('请求完成了，但没有拿到这个成员的结果', true)
+            else if (row.status === 'ok') toast(`${memberName} 额度已恢复，已放回轮转`)
+            else toast(`${memberName} 还没恢复：${row.message || row.kind || '仍被上游拒绝'}`, true)
+            await loadState()
+          } catch (e) {
+            toast(e.message, true)
+          } finally {
+            button.disabled = false
+            button.textContent = '刷新额度'
           }
         },
       }),
@@ -1450,18 +1686,80 @@ function renderPool(pool, index, total) {
 
     // 一张卡 = 一个服务商。默认只留「谁 / 能不能用 / 消耗多少」，其余进悬停：
     // 服务商全名、模型号、上下文容量、直方、上游原文都不占版面。
+    // 卡片标题用服务商真名（Opendesign-LILI），不是内部路由 id。
+    // 用户认的是自己在服务商列表里取的那个名字；路由 id 退到悬停里当排查线索。
+    const memberName = typeof member.providerName === 'string' && member.providerName !== ''
+      ? member.providerName
+      : member.label
     const showProbe = probeLine !== null && (probeLine.tone === 'warn' || probeLine.tone === 'bad')
-    const row = el('div', { class: 'member' }, [
+    const row = el('div', {
+      class: 'member',
+      oncontextmenu: (event) => {
+        event.preventDefault()
+        closeMemberMenu()
+        memberMenu = { label: member.label }
+        const popup = el('div', {
+          class: 'member-menu',
+          style: `left:${Math.max(8, Math.min(event.clientX, window.innerWidth - 220))}px;top:${Math.max(8, Math.min(event.clientY, window.innerHeight - 180))}px`,
+          onmousedown: e => e.stopPropagation(),
+          oncontextmenu: e => e.preventDefault(),
+        })
+        popup.append(el('div', { class: 'member-menu-title', text: memberName, title: `${memberName} · ${member.provider} / ${member.model}` }))
+        // 菜单里重建一套控件，不搬卡片上的节点 —— 搬走会破坏卡片自身布局。
+        const menuEfforts = Array.isArray(member.reasoningEfforts) ? member.reasoningEfforts : []
+        if (menuEfforts.length > 0) {
+          const effortSel = el('select', { 'aria-label': `${member.label} 的思考档位`, title: '这个成员发请求时用哪一档思考强度' })
+          effortSel.append(el('option', { value: '', text: '跟随' }))
+          for (const id of menuEfforts) effortSel.append(el('option', { value: id, text: id }))
+          effortSel.value = member.reasoningEffort ?? ''
+          effortSel.addEventListener('change', async () => {
+            try {
+              await api('/api/member/reasoning', { route: pool.route, label: member.label, reasoningEffort: effortSel.value })
+              closeMemberMenu()
+              await loadState()
+            } catch (e) { effortSel.value = member.reasoningEffort ?? ''; toast(e.message, true) }
+          })
+          popup.append(el('div', { class: 'row' }, [el('span', { class: 'note', text: '思考' }), effortSel]))
+        }
+        // 会员：菜单里点一下才展开编辑条（日期框不能常驻，会把按钮挤走）。
+        popup.append(el('div', { class: 'row' }, [el('span', { class: 'note', text: '会员' }), (() => {
+          const daysLeft = typeof member.memberDaysLeft === 'number' ? member.memberDaysLeft : null
+          return el('button', {
+            text: daysLeft === null ? '＋ 会员' : daysLeft < 0 ? `会员已过期 ${Math.abs(daysLeft)} 天` : daysLeft === 0 ? '会员今天到期' : `会员剩 ${daysLeft} 天`,
+            title: '登记这个号的会员开始日和周期，插件替你算还剩几天',
+            onclick: () => {
+              untilDraft.set(member.label, {
+                from: typeof member.memberFromDate === 'string' ? member.memberFromDate : '',
+                period: typeof member.memberPeriod === 'string' ? member.memberPeriod : 'month',
+              })
+              untilOpen.set(member.label, true)
+              closeMemberMenu()
+              render()
+            },
+          })
+        })()]))
+        const menuActions = el('div', { class: 'acts' }, [
+          el('button', { text: '检测', onclick: async () => { closeMemberMenu(); try { await api('/api/member/probe', { route: pool.route, label: member.label, force: true }); await loadState() } catch (e) { toast(e.message, true) } } }),
+          el('button', { text: '刷新额度', onclick: async () => { closeMemberMenu(); try { const data = await api('/api/refresh-quota', { route: pool.route, labels: [member.label] }); const result = (data.result?.results || []).find(item => item.label === member.label); toast(result?.status === 'ok' ? `${memberName} 额度已恢复，已放回轮转` : `${memberName} 还没恢复：${result?.message || result?.kind || '仍被上游拒绝'}`, result?.status !== 'ok'); await loadState() } catch (e) { toast(e.message, true) } } }),
+          el('button', { text: member.enabled ? '停用' : '启用', onclick: async () => { closeMemberMenu(); try { await api('/api/member/toggle', { route: pool.route, label: member.label, enabled: !member.enabled }); await loadState() } catch (e) { toast(e.message, true) } } }),
+          el('button', { class: 'danger', text: '移除', disabled: pool.members.length <= 1 ? 'disabled' : undefined, onclick: async () => { closeMemberMenu(); const yes = await ask({ title: '移除成员', body: `从「${pool.displayName}」移除 ${memberName}？`, confirmLabel: '移除', danger: true }); if (yes !== true) return; try { await api('/api/member/remove', { route: pool.route, label: member.label }); await loadState() } catch (e) { toast(e.message, true) } } }),
+        ])
+        popup.append(menuActions)
+        document.body.append(popup)
+      },
+    }, [
       el('div', { class: 'member-head' }, [
         priorityControl,
         el('div', {
           class: 'cell clip member-name',
           title: [
-            member.label,
+            memberName,
+            `服务商 ${member.provider}`,
+            member.providerName !== member.label ? `成员键 ${member.label}` : '',
             `${member.provider} / ${member.model}`,
             capacityText(member),
           ].filter(text => text !== '').join('\n'),
-          text: member.label,
+          text: memberName,
         }),
         status,
       ]),
@@ -1480,6 +1778,8 @@ function renderPool(pool, index, total) {
           text: probeLine.text,
         })
         : document.createTextNode(''),
+      // 会员编辑条展开时单独一行（它的可见性不依赖已隐藏的 .member-ops）。
+      untilOpen.get(member.label) === true ? untilControl : document.createTextNode(''),
       el('div', { class: 'member-ops' }, [effortControl, actions]),
     ])
     // 拖这张卡就是拖这个成员：目标是同池里的另一张卡。

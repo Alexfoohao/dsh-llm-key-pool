@@ -158,7 +158,15 @@ window.__ModuleLoader__.load({
 .klp-priority.pr-n{background:var(--klp-chip);color:var(--klp-ink3)}
 .klp-priority:focus-visible{outline:2px solid var(--klp-accent);outline-offset:2px}
 .klp-member-name{flex:1;min-width:0;font-size:13px;line-height:19px}
-.klp-member-ops{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px;border-top:.5px solid var(--klp-line-weak)}
+.klp-member-ops{display:none}
+/* 会员编辑条单独一行：它不在已隐藏的操作区里，展开时才出现。 */
+.klp-member-until{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.klp-member-until:empty{display:none}
+.klp-member-menu{position:fixed;z-index:50;min-width:190px;padding:6px;border:1px solid var(--klp-line);border-radius:10px;background:var(--klp-card);box-shadow:0 10px 28px color-mix(in srgb,var(--klp-ink) 22%,transparent)}
+.klp-member-menu-title{padding:6px 8px;color:var(--klp-ink3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.klp-member-menu .klp-acts{display:flex;flex-wrap:wrap;gap:5px;padding:4px 2px 2px}
+.klp-member-menu .klp-row{display:flex;align-items:center;gap:6px;padding:4px 2px}
+.klp-member-menu .klp-input,.klp-member-menu select{max-width:150px}
 .klp-mono{font-family:var(--klp-mono);font-size:11.5px;line-height:16px;color:var(--klp-ink3);word-break:break-word}
 .klp-cell{font-size:13px;line-height:19px;color:var(--klp-ink);word-break:break-word;overflow-wrap:anywhere}
 /* 长内容截断成两行，鼠标悬停看全文；不靠拉宽表格换可读性。 */
@@ -181,6 +189,24 @@ window.__ModuleLoader__.load({
 .klp-shell-title{font-size:13px;line-height:19px;font-weight:600;color:var(--klp-ink)}
 .klp-empty{padding:28px 14px;text-align:center;color:var(--klp-ink3);font-size:13px;line-height:20px}
 .klp-acts{display:flex;align-items:center;gap:4px;justify-content:flex-end;flex-wrap:nowrap}
+/* 会员到期：一个原生日期框，宽度只够放 yyyy-mm-dd。空着 = 没登记，界面就不显示倒计时。 */
+.klp-until{flex:none;height:26px;padding:0 4px;border:1px solid var(--klp-line);border-radius:var(--klp-r2);background:var(--klp-card);color:var(--klp-ink);font-family:var(--klp-mono);font-size:11.5px;outline:none;min-width:0;width:118px}
+.klp-until:focus-visible{border-color:var(--klp-accent)}
+.klp-until.klp-until-soon{border-color:var(--klp-warn-text);color:var(--klp-warn-text)}
+.klp-until.klp-until-over{border-color:var(--klp-bad-text);color:var(--klp-bad-text)}
+.klp-until-wrap{display:flex;align-items:center;gap:4px;flex:none;min-width:0}
+.klp-until-tag{flex:none;font-size:11.5px;line-height:16px;white-space:nowrap}
+/* 收起态就是一颗文字按钮，和「检测/停用」同一行，不额外占高度。 */
+.klp-until-btn{flex:none;height:26px;padding:0 6px;border:1px solid var(--klp-line);border-radius:var(--klp-r2);background:transparent;color:var(--klp-ink3);font-family:inherit;font-size:11.5px;line-height:1;cursor:pointer;white-space:nowrap;outline:none}
+.klp-until-btn:hover{background:var(--klp-hover);color:var(--klp-ink)}
+.klp-until-btn:focus-visible{border-color:var(--klp-accent)}
+.klp-until-x{flex:none;width:22px;height:22px;padding:0;border:none;border-radius:var(--klp-r2);background:transparent;color:var(--klp-ink3);font-size:13px;line-height:1;cursor:pointer}
+.klp-until-x:hover{background:var(--klp-hover);color:var(--klp-ink)}
+/* 周期下拉与「存」，和日期框同一行，高度对齐。 */
+.klp-until-sel{flex:none;height:26px;padding:0 4px;border:1px solid var(--klp-line);border-radius:var(--klp-r2);background:var(--klp-input,transparent);color:var(--klp-ink);font-family:inherit;font-size:11.5px;line-height:1;cursor:pointer;outline:none}
+.klp-until-sel:focus-visible{border-color:var(--klp-accent)}
+.klp-until-ok{flex:none;height:26px;padding:0 8px;border:1px solid var(--klp-accent);border-radius:var(--klp-r2);background:var(--klp-accent);color:#fff;font-family:inherit;font-size:11.5px;line-height:1;cursor:pointer;white-space:nowrap}
+.klp-until-ok:disabled{opacity:.45;cursor:default}
 .klp-scrim{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(0,0,0,.35)}
 .klp-modal{width:min(420px,100%);max-height:calc(100vh - 40px);overflow:auto;display:flex;flex-direction:column;gap:12px;padding:16px;border:.5px solid var(--klp-stroke);border-radius:var(--klp-r4);background:var(--dsw-alias-bg-layer-1,var(--bt-card,#fff));box-shadow:var(--klp-shadow);font-family:var(--klp-font);color:var(--klp-ink)}
 .klp-modal-title{margin:0;font-size:15px;line-height:22px;font-weight:600;color:var(--klp-ink)}
@@ -867,6 +893,8 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       // 本地点了检测、还没等下一次 state 刷新回来的成员 label，用来即时显示“检测中”。
       const [probing, setProbing] = React.useState({})
+      // 同上，给「刷新额度」用：它是真发请求，一次可能好几秒，按钮必须当场变。
+      const [refreshing, setRefreshing] = React.useState({})
       // 拖动状态：dragging 是正在拖的那一个（成员 label 或 'card'），
       // rowMark / cardMark 是落点提示（哪个、落它前面还是后面）。
       const [dragging, setDragging] = React.useState(null)
@@ -874,12 +902,66 @@ window.__ModuleLoader__.load({
       const [cardMark, setCardMark] = React.useState(null)
       // 卡片头「⋯」展开状态。次要动作收在里面，默认不占版面。
       const [menu, setMenu] = React.useState(false)
+      // 会员到期：收起态只有一行字，点开才出「开始日 + 周期」。
+      // 为什么不让人直接填到期日：买的时候手上只有"哪天开始、买了多久"这两个事实，
+      // 到期日是要人自己心算的东西，算错一天就照着假数字做决定。
+      // 为什么点开不是立刻出日期框发请求：日期框有年月日三段，点月份箭头时值还没拼完，
+      // 那时发出去就是一个空值/半截值，后端只能报错。所以点开先填，按「保存」才提交。
+      const [untilOpen, setUntilOpen] = React.useState({})
+      const [untilDraft, setUntilDraft] = React.useState({})
+      const [memberMenu, setMemberMenu] = React.useState(null)
+      React.useEffect(() => {
+        if (memberMenu === null) return undefined
+        const close = () => setMemberMenu(null)
+        document.addEventListener('mousedown', close)
+        document.addEventListener('scroll', close, true)
+        return () => { document.removeEventListener('mousedown', close); document.removeEventListener('scroll', close, true) }
+      }, [memberMenu])
       const probeOne = (label) => props.run(async () => {
         setProbing(prev => Object.assign({}, prev, { [label]: true }))
         try {
           await request('/api/member/probe', { route: pool.route, label, force: true })
         } finally {
           setProbing(prev => {
+            const next = Object.assign({}, prev)
+            delete next[label]
+            return next
+          })
+        }
+      })
+      // 刷新额度：充值之后让插件重新认一次。请求自己会做「先验证再解封」，
+      // 这里负责把按钮变成「刷新中」，并把结果原样告诉用户 —— 点了没反应最糟。
+      const refreshQuotaOne = (label) => props.run(async () => {
+        setRefreshing(prev => Object.assign({}, prev, { [label]: true }))
+        try {
+          const data = await request('/api/refresh-quota', { route: pool.route, labels: [label] })
+          const row = (data?.result?.results ?? []).find(item => item.label === label)
+          const target = pool.members.find(item => item.label === label)
+          const name = key => (target !== undefined && typeof target.providerName === 'string' && target.providerName !== ''
+            ? target.providerName
+            : key)
+          const shown = name(label)
+          if (row === undefined) {
+            await props.ask({ kind: 'alert', title: '刷新额度', body: '请求完成了，但没有拿到这个成员的结果。' })
+          } else if (row.status === 'ok') {
+            await props.ask({
+              kind: 'alert',
+              title: '额度已恢复',
+              body: `${shown} 探通了，额度冷却已解除，它已经回到轮转里。`,
+            })
+          } else {
+            await props.ask({
+              kind: 'alert',
+              title: '额度还没恢复',
+              body: [
+                `${shown} 这次没探通，冷却保留（没有盲清）。`,
+                '',
+                typeof row.message === 'string' && row.message !== '' ? row.message : '',
+              ].filter(text => text !== '').join('\n'),
+            })
+          }
+        } finally {
+          setRefreshing(prev => {
             const next = Object.assign({}, prev)
             delete next[label]
             return next
@@ -1033,6 +1115,108 @@ window.__ModuleLoader__.load({
         )
       }
 
+      // 会员编辑条：卡片上和右键菜单里都要用，所以必须是卡片作用域的函数，按成员现算。
+      // 它原来定义在成员 map 的回调里，菜单在外面直接引用 untilCell —— 右键一开就抛
+      // ReferenceError: untilCell is not defined，React 把整棵设置页卸载掉，表现就是
+      // 「右键导致黑屏」。两处各自调用一次，React 元素实例也各是各的，不复用。
+      const untilControlFor = (member) => {
+        // 会员：登记「从哪天开始 + 买了多久」，到期日是插件算出来的。
+        // 为什么不让插件自动查：号池插件按设计不读密钥（密钥由 DSH 自己按
+        // apiKeyEnv 解析），而 DSH 的 listProviders() 只给 {id,name}，拿不到
+        // 每家上游的 baseURL；各家会员接口也没有统一形状。与其猜，不如填一次。
+        // 空着 = 没登记 → 不显示倒计时，不占版面。
+        const daysLeft = typeof member.memberDaysLeft === 'number' ? member.memberDaysLeft : null
+        const untilDate = typeof member.memberUntilDate === 'string' ? member.memberUntilDate : ''
+        const fromDate = typeof member.memberFromDate === 'string' ? member.memberFromDate : ''
+        const periodNow = typeof member.memberPeriod === 'string' ? member.memberPeriod : 'month'
+        // 只有真的快到期才值得占版面；>7 天就安静放着。
+        const untilTone = daysLeft === null
+          ? ''
+          : daysLeft < 0 ? ' klp-until-over' : daysLeft <= 7 ? ' klp-until-soon' : ''
+        const periodText = periodNow === 'year' ? '一年' : '一个月'
+        const untilHint = daysLeft === null
+          ? '登记这个号的会员开始日和周期，卡片会算还剩几天。空着等于不登记。'
+          : daysLeft < 0
+            ? `会员已过期 ${Math.abs(daysLeft)} 天（${untilDate} 到期，${fromDate} 起 · ${periodText}）。点开可改。`
+            : daysLeft === 0
+              ? `会员今天（${untilDate}）到期（${fromDate} 起 · ${periodText}）。`
+              : `会员还剩 ${daysLeft} 天（${untilDate} 到期，${fromDate} 起 · ${periodText}）。`
+        const open = untilOpen[member.label] === true
+        // 收起态：只有一行字，不占按钮行。快到期/已过期才染色。
+        if (!open) {
+          return h('button', {
+            className: `klp-until-btn${untilTone === ' klp-until-over' ? ' klp-tone-bad' : untilTone === ' klp-until-soon' ? ' klp-tone-warn' : ''}`,
+            title: `${untilHint}\n点一下改`,
+            onClick: () => {
+              setUntilDraft(prev => Object.assign({}, prev, {
+                [member.label]: { from: fromDate, period: periodNow },
+              }))
+              setUntilOpen(prev => Object.assign({}, prev, { [member.label]: true }))
+            },
+          }, daysLeft === null
+            ? '＋ 会员'
+            : daysLeft < 0
+              ? `会员已过期 ${Math.abs(daysLeft)} 天`
+              : daysLeft === 0
+                ? '会员今天到期'
+                : `会员剩 ${daysLeft} 天`)
+        }
+        // 展开态：开始日 + 周期 + 保存。**不边填边发** —— 日期框有年月日三段，
+        // 点月份箭头那一刻值还没拼完，发出去只能报错。填完按「保存」才提交。
+        const draft = untilDraft[member.label] ?? { from: fromDate, period: periodNow }
+        const setDraft = patch => setUntilDraft(prev => Object.assign({}, prev, {
+          [member.label]: Object.assign({}, draft, patch),
+        }))
+        const commit = () => {
+          if (draft.from.trim() === '') return
+          props.run(() => request('/api/member/until', {
+            route: pool.route,
+            label: member.label,
+            memberFromDate: draft.from.trim(),
+            memberPeriod: draft.period,
+          })).then(() => {
+            setUntilOpen(prev => Object.assign({}, prev, { [member.label]: false }))
+            setUntilDraft(prev => {
+              const next = Object.assign({}, prev)
+              delete next[member.label]
+              return next
+            })
+          })
+        }
+        return h('div', { className: 'klp-until-wrap' },
+          h('input', {
+            type: 'date',
+            className: `klp-until${untilTone}`,
+            value: draft.from,
+            title: '会员是从哪天开始的',
+            'aria-label': `${member.label} 的会员开始日`,
+            onChange: event => setDraft({ from: event.target.value }),
+            onKeyDown: event => { if (event.key === 'Enter') commit() },
+          }),
+          h('select', {
+            className: 'klp-until-sel',
+            value: draft.period,
+            title: '买了多久',
+            'aria-label': `${member.label} 的会员周期`,
+            onChange: event => setDraft({ period: event.target.value }),
+          },
+            h('option', { value: 'month' }, '一个月'),
+            h('option', { value: 'year' }, '一年'),
+          ),
+          h('button', {
+            className: 'klp-until-ok',
+            title: '保存',
+            disabled: draft.from.trim() === '',
+            onClick: commit,
+          }, '存'),
+          h('button', {
+            className: 'klp-until-x',
+            title: '收起',
+            onClick: () => setUntilOpen(prev => Object.assign({}, prev, { [member.label]: false })),
+          }, '×'),
+        )
+      }
+
       const rows = pool.members.map((member, index) => {
         const status = member.available === false
           ? h('span', { className: 'klp-status klp-tone-bad' }, '服务商已删除')
@@ -1146,17 +1330,35 @@ window.__ModuleLoader__.load({
         // 服务商全名、模型号、上下文容量、成败次数、上游原文全部进悬停 —— 这些平时
         // 不用看，摊在卡片上只会把「哪个能用」这件事淹掉。
         const showProbe = probeInfo !== null && (probeInfo.tone === 'warn' || probeInfo.tone === 'bad')
-        return h('div', Object.assign({ key: member.label, className: rowClass || undefined }, rowDrag, rowKeys),
+        // 卡片标题用服务商真名（Opendesign-LILI），不是内部路由 id（open-design-lili）。
+        // 用户认的是自己在服务商列表里取的那个名字，两处对不上他就会问
+        // 「为什么号池显示的名字和我的服务商不一样」。路由 id 退到悬停里当排查线索。
+        const memberTitle = typeof member.providerName === 'string' && member.providerName !== ''
+          ? member.providerName
+          : member.label
+        return h('div', Object.assign({
+          key: member.label,
+          className: rowClass || undefined,
+          onContextMenu: (event) => {
+            event.preventDefault()
+            setMemberMenu({ label: member.label, x: event.clientX, y: event.clientY })
+          },
+        }, rowDrag, rowKeys),
           h('div', { className: 'klp-member-head' },
             priorityCell,
             h('div', {
               className: 'klp-cell klp-clip klp-member-name',
               title: [
-                member.label,
+                memberTitle,
+                `服务商 ${member.provider}`,
+                member.providerName !== member.label ? `成员键 ${member.label}` : '',
                 `${member.provider} / ${member.model}`,
                 capacityText(member),
+                // 上次「检测」的结论（含推理三态）留在这里的悬停里：操作按钮已经收进
+                // 右键菜单，结论不能跟着一起消失 —— 它是判断这个号好不好用的依据。
+                probeInfo === null ? '' : probeInfo.text,
               ].filter(text => text !== '').join('\n'),
-            }, member.label),
+            }, memberTitle),
             status,
           ),
           usage === ''
@@ -1173,20 +1375,17 @@ window.__ModuleLoader__.load({
               title: probeInfo.title,
             }, probeInfo.text)
             : null,
+          // 会员编辑条不能留在 .klp-member-ops 里：那个容器整体隐藏了，展开的日期框
+          // 会跟着一起看不见。收起态也不占卡面 —— 入口在右键菜单里，这里只在展开时出现。
+          untilOpen[member.label] === true
+            ? h('div', { className: 'klp-member-until' }, untilControlFor(member))
+            : null,
           h('div', { className: 'klp-member-ops' }, effortCell,
             h('div', { className: 'klp-acts' },
-              btn(probing[member.label] ? '检测中' : '检测', () => probeOne(member.label), {
-                disabled: probing[member.label] === true,
-                title: probeInfo === null
-                  ? '真发一句最小请求，看这个号现在通不通；通了会自动清掉它的冷却'
-                  : `上次检测：${probeInfo.text}`,
-              }),
-              btn(member.enabled === false ? '启用' : '停用', () => props.run(() => (
-                request('/api/member/toggle', { route: pool.route, label: member.label, enabled: member.enabled === false })
-              )), { title: member.enabled === false ? '放回调度' : '暂时不让它参与调度，冷却和统计都保留' }),
-              btn('移除', () => props.run(() => request('/api/member/remove', { route: pool.route, label: member.label })), {
-                disabled: pool.members.length <= 1, danger: true, title: '从池里去掉（不影响服务商配置）',
-              }),
+              btn(probing[member.label] ? '检测中' : '检测', () => probeOne(member.label), { disabled: probing[member.label] === true }),
+              btn(refreshing[member.label] ? '刷新中' : '刷新额度', () => refreshQuotaOne(member.label), { disabled: refreshing[member.label] === true }),
+              btn(member.enabled === false ? '启用' : '停用', () => props.run(() => request('/api/member/toggle', { route: pool.route, label: member.label, enabled: member.enabled === false }))),
+              btn('移除', () => props.run(() => request('/api/member/remove', { route: pool.route, label: member.label })), { disabled: pool.members.length <= 1, danger: true }),
             ),
           ),
         )
@@ -1194,11 +1393,33 @@ window.__ModuleLoader__.load({
 
       // 成员不再用表格：每个服务商一张卡片，左右自动铺满、窄屏自动单列。
       const memberGrid = h('div', { className: 'klp-members' }, rows)
+      const menuMember = memberMenu === null ? null : pool.members.find(item => item.label === memberMenu.label)
+      const memberPopup = menuMember === undefined || memberMenu === null ? null : (() => {
+        const efforts = Array.isArray(menuMember.reasoningEfforts) ? menuMember.reasoningEfforts : []
+        const menuTitle = menuMember.providerName || menuMember.label
+        return h('div', {
+          className: 'klp-member-menu',
+          style: { left: `${Math.max(8, Math.min(memberMenu.x, window.innerWidth - 215))}px`, top: `${Math.max(8, Math.min(memberMenu.y, window.innerHeight - 190))}px` },
+          onMouseDown: event => event.stopPropagation(),
+          onContextMenu: event => event.preventDefault(),
+        },
+          h('div', { className: 'klp-member-menu-title', title: `${menuTitle}\n${menuMember.provider} / ${menuMember.model}` }, menuTitle),
+          efforts.length === 0 ? null : sel(menuMember.reasoningEffort ?? '', [{ value: '', label: '跟随' }].concat(efforts.map(id => ({ value: id, label: id }))), value => { setMemberMenu(null); props.run(() => request('/api/member/reasoning', { route: pool.route, label: menuMember.label, reasoningEffort: value })) }, 150, `${menuMember.label} 的思考档位`),
+          h('div', { className: 'klp-row' }, h('span', { className: 'klp-note' }, '会员'), untilControlFor(menuMember)),
+          h('div', { className: 'klp-acts' },
+            btn(probing[menuMember.label] ? '检测中' : '检测', () => { setMemberMenu(null); probeOne(menuMember.label) }, { disabled: probing[menuMember.label] === true }),
+            btn(refreshing[menuMember.label] ? '刷新中' : '刷新额度', () => { setMemberMenu(null); refreshQuotaOne(menuMember.label) }, { disabled: refreshing[menuMember.label] === true }),
+            btn(menuMember.enabled === false ? '启用' : '停用', () => { setMemberMenu(null); props.run(() => request('/api/member/toggle', { route: pool.route, label: menuMember.label, enabled: menuMember.enabled === false })) }),
+            btn('移除', () => { setMemberMenu(null); props.run(() => request('/api/member/remove', { route: pool.route, label: menuMember.label })) }, { disabled: pool.members.length <= 1, danger: true }),
+          ),
+        )
+      })()
 
       return h('div', Object.assign({ className: cardClass }, cardDrag, cardKeys),
         head,
         summaryBand(pool),
         memberGrid,
+        memberPopup,
         h('div', { className: 'klp-foot' },
           h(AddMember, {
             candidates: props.candidates,
@@ -1399,8 +1620,7 @@ window.__ModuleLoader__.load({
 
       const style = h('style', { key: 'klp-style' }, CSS)
 
-      // 更新条。原则：默认安静，只有真有事（有新版 / 装完待重启 / 出错）才显眼。
-      // 版本号永远露出来，用户随时能知道自己在用哪一版。
+      // 更新条。原则：默认完全不出现，只有真有事（有新版 / 装完待重启）才露出来。
       const checkNow = async () => {
         setUpdateBusy('check')
         setUpdateNotice(null)
@@ -1408,15 +1628,13 @@ window.__ModuleLoader__.load({
           const answer = await request('/api/update/check', {})
           setUpdate(answer.update ?? null)
           const result = answer.result ?? {}
-          if (result.ok !== true) {
-            setUpdateNotice({ tone: 'bad', text: result.error || '检查更新失败' })
-          } else if (result.newer === true) {
+          if (result.ok === true && result.newer === true) {
             setUpdateNotice({ tone: 'info', text: `有新版本 ${result.latestVersion}` })
           } else {
-            setUpdateNotice({ tone: 'ok', text: '已经是最新版' })
+            setUpdateNotice(null)
           }
-        } catch (failure) {
-          setUpdateNotice({ tone: 'bad', text: failure.message })
+        } catch (_failure) {
+          setUpdateNotice(null)
         } finally {
           setUpdateBusy(null)
         }
@@ -1459,6 +1677,9 @@ window.__ModuleLoader__.load({
         const check = update.lastCheck
         const newer = check !== undefined && check !== null && check.ok === true && check.newer === true
         const pending = update.pendingRestart === true
+        // 更新通知条只在有新版、更新后待重启，或刚才操作有结果时显示。
+        // 平时收起来，避免每次打开设置都占一行。
+        if (!newer && !pending && updateNotice === null) return null
         const versionText = installed !== undefined && installed !== running
           ? `${installed}（正在跑 ${running}）`
           : `${running ?? installed ?? '未知'}`
@@ -1516,10 +1737,16 @@ window.__ModuleLoader__.load({
             })
             : null,
           h('div', { className: 'klp-modal-actions' },
-            btn('取消', () => answer(null)),
-            btn(dialog.spec.confirmLabel || '确定', () => answer(
-              dialog.spec.kind === 'prompt' ? (dialog.value ?? dialog.spec.value) : true,
-            ), { solid: true, danger: dialog.spec.danger === true }),
+            // alert 只有一个「知道了」：它是通知，不是选择，多给一个「取消」会
+            // 让人以为这两颗按钮做的事不一样。
+            dialog.spec.kind === 'alert'
+              ? btn(dialog.spec.confirmLabel || '知道了', () => answer(true), { solid: true })
+              : [
+                btn('取消', () => answer(null)),
+                btn(dialog.spec.confirmLabel || '确定', () => answer(
+                  dialog.spec.kind === 'prompt' ? (dialog.value ?? dialog.spec.value) : true,
+                ), { solid: true, danger: dialog.spec.danger === true }),
+              ],
           ),
         ),
       )

@@ -140,6 +140,18 @@ const startsWithButton = (tree, prefix) => findAll(tree, node => node.type === '
 
 let loads = null
 globalThis.window = { __ModuleLoader__: { load(definition) { loads = definition } } }
+// 最小 document 桩：右键菜单开着时会挂 mousedown / scroll 监听来收起，
+// 没有它这段副作用会抛错，把后面的用例全带偏。
+const listeners = []
+globalThis.document = {
+  addEventListener(type, fn) { listeners.push([type, fn]) },
+  removeEventListener(type, fn) {
+    const at = listeners.findIndex(item => item[0] === type && item[1] === fn)
+    if (at >= 0) listeners.splice(at, 1)
+  },
+  querySelector() { return null },
+  activeElement: null,
+}
 const realSetInterval = globalThis.setInterval
 globalThis.setInterval = () => 0
 globalThis.confirm = () => true
@@ -599,6 +611,48 @@ if (providerSelect !== undefined) {
   check('服务商下拉不含号池自己', !options.includes('pool'), options.join(','))
 }
 
+// ---- 右键菜单：真渲染一遍（作用域错会在这里炸）----
+// 只扫源码抓不到「会员编辑条定义在成员 map 里、菜单在 map 外面引用」这种作用域错：
+// 一点右键就抛 ReferenceError，React 把整棵设置页卸载，用户看到的就是「右键黑屏」。
+// 这里真开一次菜单、真读一次树；读完把菜单收掉，状态不带给后面的用例。
+{
+  globalThis.window.innerWidth = 1200
+  globalThis.window.innerHeight = 800
+  const memberCards = t => findAll(t, node => node.type === 'div' && typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-member'))
+  let base = render(Component)
+  for (let guard = 0; guard < 3 && memberCards(base).length === 0; guard += 1) {
+    const arrows = findAll(base, node => node.type === 'button' && buttonText(node) === '▸')
+    if (arrows.length === 0) break
+    for (const arrow of arrows) arrow.props.onClick()
+    base = render(Component)
+  }
+  const cards = memberCards(base)
+  check('右键前成员卡就在', cards.length > 0, `cards=${cards.length}`)
+  check('成员卡挂了 onContextMenu', cards.length > 0 && typeof cards[0].props.onContextMenu === 'function')
+  let thrown = null
+  let popped = null
+  try {
+    if (cards.length > 0) {
+      cards[0].props.onContextMenu({ preventDefault: () => {}, clientX: 120, clientY: 80 })
+      popped = render(Component)
+    }
+  } catch (error) {
+    thrown = error
+  }
+  check('打开右键菜单不抛错（整页不黑）', thrown === null,
+    thrown === null ? '' : String((thrown && thrown.message) || thrown))
+  const menus = popped === null ? [] : findAll(popped, node => typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-member-menu'))
+  check('右键后渲染出菜单', menus.length === 1, `menu=${menus.length}`)
+  const menuText = menus.length === 0 ? '' : textsOf(menus[0]).join(' ')
+  check('菜单里会员入口还在', menuText.includes('会员'), menuText.slice(0, 200))
+  check('菜单里有检测与刷新额度', menuText.includes('检测') && menuText.includes('刷新额度'), menuText.slice(0, 200))
+  // 收菜单：client.js 用 document 上的 mousedown 关它，这里派发一次。
+  for (const [type, fn] of listeners.filter(item => item[0] === 'mousedown')) fn({})
+  render(Component)
+}
+
 // ---- 接口挂了 → 有提示 ----
 {
   frames.clear()
@@ -772,10 +826,130 @@ if (providerSelect !== undefined) {
     check('client.js 的状态操作行不换行', /\.klp-head-acts\{[^}]*flex-wrap:nowrap/.test(source))
   }
 
+  // ---- 会员到期：两个界面都要有登记入口，且不写死到期后自动停用 ----
+  // 为什么单独卡这条：这个字段容易只做一半 —— 界面上有框、后端没收，
+  // 或者反过来。而且「到期自动停用」是个看着合理、实际很危险的顺手实现：
+  // 用户可能刚续过费，插件却把号停掉。这里直接把三条口径钉住。
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    check('client.js 有会员开始日输入框', /会员开始日/.test(source))
+    check('client.js 有会员周期下拉', /会员周期/.test(source))
+    check('client.js 周期只有一个月和一年', /value: 'month'/.test(source) && /value: 'year'/.test(source))
+    check('client.js 默认收起只有一行小字', /＋ 会员/.test(source))
+    check('client.js 收起态是可点的按钮', /klp-until-btn/.test(source))
+    check('client.js 调 member/until 接口', /\/api\/member\/until/.test(source))
+    check('面板也有会员开始日输入框', /会员开始日/.test(panel))
+    check('面板也有会员周期下拉', /会员周期/.test(panel))
+    check('面板默认收起只有一行小字', /＋ 会员/.test(panel))
+    check('面板收起态是可点的按钮', /until-btn/.test(panel))
+    check('面板也调 member/until 接口', /\/api\/member\/until/.test(panel))
+    // 日期框不能常驻：常驻会把操作按钮挤到下一行（实测截图里就是这样）。
+    check('client.js 日期框默认不渲染', /untilOpen\[member\.label\] === true/.test(source))
+    check('面板日期框默认不渲染', /untilOpen\.get\(member\.label\) === true/.test(panel))
+    // 快到期 / 已过期要染色，且两种状态用不同色（不能一个颜色糊过去）。
+    check('client.js 到期快到与已过期分色', /klp-until-soon/.test(source) && /klp-until-over/.test(source))
+    check('面板到期快到与已过期分色', /until-soon/.test(panel) && /until-over/.test(panel))
+    // 回归：曾经「点日期框的月份箭头就报错」—— 三段没拼完就把值发给了后端。
+    // 现在两边的日期框都只改本地草稿，按「存」才发请求。
+    check('client.js 填日期只改草稿不请求', /setDraft\(\{ from: event\.target\.value \}\)/.test(source))
+    check('面板填日期只改草稿不请求', /draft\.from = input\.value/.test(panel))
+    check('client.js 有保存按钮', /klp-until-ok/.test(source))
+    check('面板有保存按钮', /until-ok/.test(panel))
+    // 后端：登记、清除、跨重启保留三条都要在。
+    const backend = readFileSync(new URL('./index.js', import.meta.url), 'utf8')
+    check('后端有 setMemberTerm', /setMemberTerm\(route, label, startValue, periodValue\)/.test(backend))
+    check('后端有 setMemberUntil', /setMemberUntil\(route, label, until\)/.test(backend))
+    check('后端把会员字段写进持久化', /\.\.\.memberFieldsOf\(member\)/.test(backend))
+    check('后端从持久化读回会员字段', /memberFieldsOf\(member\)/.test(backend))
+    check('后端在快照里报剩余天数', /row\.memberDaysLeft = daysUntil/.test(backend))
+    check('后端在快照里报开始日与周期', /row\.memberFromDate = formatLocalDate/.test(backend) && /row\.memberPeriod = memberPeriod/.test(backend))
+    // 到期不自动停用：不该出现「过期就把 enabled 改 false」这种联动。
+    check('到期不自动停用成员', !/member\.memberUntil[^]{0,200}?member\.enabled\s*=\s*false/.test(backend))
+  }
+
+  // ---- 卡片显示服务商真名，不是内部路由 id ----
+  // 真机症状：号池卡片写 open-design-lili，服务商列表里叫 Opendesign-LILI，
+  // 用户就问「为什么号池显示的名字和我的服务商不一样」。显示归显示：标题用真名，
+  // 内部键（label）一个字不动 —— 它是冷却账本和操作接口的定位符。
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    const backend = readFileSync(new URL('./index.js', import.meta.url), 'utf8')
+    check('后端提供 providerNames 查真名', /providerNames\(\)\s*\{/.test(backend))
+    check('后端用 listProviders 建索引', /ctx\.llm\.listProviders\(\)/.test(backend))
+    check('后端快照带 providerName', /providerName:\s*names\.get\(member\.provider\)/.test(backend))
+    check('client.js 标题取 providerName', /member\.providerName\s*\|\|/.test(source) || /memberTitle\s*=/.test(source))
+    check('client.js 悬停里仍留着成员键', /成员键 \$\{member\.label\}/.test(source))
+    check('面板标题取 providerName', /member\.providerName\s*\|\|/.test(panel) || /const memberName/.test(panel))
+    check('面板悬停里仍留着成员键', /成员键 \$\{member\.label\}/.test(panel))
+  }
+
+  // ---- 充值后刷新额度 ----
+  // 充电了以后不能干等冷却到期。但也不能盲清冷却（真没额度时会把号塞回调度
+  // 白撞一轮）—— 所以是「先真发一句请求验证，通了才解封」。
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    const backend = readFileSync(new URL('./index.js', import.meta.url), 'utf8')
+    check('后端有 refreshQuota', /async refreshQuota\(route, labels\)/.test(backend))
+    check('后端刷新走 releaseQuota', /releaseQuota:\s*true/.test(backend))
+    check('后端跑探针时把 releaseQuota 传下去', /keepQuota:\s*options\.releaseQuota !== true/.test(backend))
+    check('后端探针接收 options', /runProbe\(pool, member, key, startedAt, options/.test(backend))
+    check('后端有 /api/refresh-quota 端点', /'\/api\/refresh-quota'/.test(backend))
+    check('client.js 有刷新额度按钮', /刷新额度/.test(source))
+    check('client.js 调 refresh-quota', /\/api\/refresh-quota/.test(source))
+    check('client.js 有刷新中状态', /refreshing\[/.test(source))
+    check('面板有刷新额度按钮', /刷新额度/.test(panel))
+    check('面板调 refresh-quota', /\/api\/refresh-quota/.test(panel))
+    // 面板既要有单卡的（点名 labels），也要有整池的（只给 route）。
+    check('面板单卡刷新点名成员', /labels: \[member\.label\]/.test(panel))
+    check('面板支持整池刷新', /refresh-quota', \{ route: pool\.route \}/.test(panel))
+    // alert 弹窗只留一颗「知道了」：它是通知不是选择。
+    check('client.js 的 alert 弹窗只有一颗按钮', /dialog\.spec\.kind === 'alert'/.test(source))
+  }
+
+  // ---- 成员操作收进右键菜单；更新条只在有更新时出现 ----
+  // 卡面上只留「谁 / 能不能用 / 消耗多少」，思考档位、会员、检测、刷新额度、启停、
+  // 移除全进右键弹窗 —— 六个控件摊在卡上会把「哪个能用」这件事淹掉。
+  // 更新条反过来：它只在真有事（有新版 / 装完待重启）时出现，平时整条不渲染。
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    check('client.js 右键成员行开菜单', /onContextMenu:\s*\(event\)\s*=>\s*\{[^}]*setMemberMenu/.test(source))
+    check('client.js 菜单用固定定位', /\.klp-member-menu\{position:fixed/.test(source))
+    check('client.js 卡面操作区已隐藏', /\.klp-member-ops\{display:none\}/.test(source))
+    check('client.js 菜单里仍有全部六个入口', /klp-member-menu/.test(source)
+      && /刷新额度/.test(source) && /klp-until-btn/.test(source))
+    check('client.js 点空白/滚动关菜单', /removeEventListener\('mousedown'/.test(source))
+    check('client.js 菜单位置夹在视口内', /window\.innerWidth - 215/.test(source))
+    check('面板右键成员行开菜单', /oncontextmenu:\s*\(event\)\s*=>\s*\{[^}]*memberMenu/.test(panel))
+    check('面板菜单用固定定位', /\.member-menu\s*\{[^}]*position:\s*fixed/.test(panel))
+    check('面板卡面操作区已隐藏', /\.member-ops\s*\{\s*display:\s*none/.test(panel))
+    check('面板有收起菜单的全局入口', /const closeMemberMenu/.test(panel))
+    check('面板菜单夹在视口内', /window\.innerWidth - 220/.test(panel))
+    check('client.js 无更新时整条不渲染', /if \(!newer && !pending && updateNotice === null\) return null/.test(source))
+    check('面板无更新时整条隐藏', /bar\.hidden = !\(newer \|\| pending\)/.test(panel))
+    check('client.js 查完没新版不留提示', /setUpdateNotice\(null\)/.test(source))
+    check('面板查完没新版不留提示', /updateNotice = null/.test(panel))
+  }
+
   // ---- 空池引导 ----
   check('空池有下一步按钮', /新建第一个号池/.test(source))
   check('没有服务商时给不同说明', /先在 DS Bot 里配好至少一个模型服务商/.test(source))
 }
+// ---- 右键菜单：作用域检查（静态） ----
+// 真正的「点开右键不黑屏」由無頭頁面实测（见 INSTALL.md「右键菜单自检」）；
+// 这里只钉住那个踩过的坑：会员编辑条不能是成员 map 里的局部变量被菜单引用。
+{
+  const code = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  check('会员编辑条提成了卡片作用域的函数', /const untilControlFor = \(member\) =>/.test(code))
+  check('卡面与菜单都调用同一个函数',
+    /untilControlFor\(member\)/.test(code) && /untilControlFor\(menuMember\)/.test(code))
+  // 菜单块里不许再出现裸的 untilCell 引用（注释里提到根因不算）。
+  const from = code.indexOf('const memberPopup')
+  const menuBlock = from < 0 ? '' : code.slice(from, code.indexOf('return h(\'div\', Object.assign({ className: cardClass }', from))
+  check('取到了右键菜单那段代码', menuBlock.length > 0, `len=${menuBlock.length}`)
+  check('菜单块里没有裸的 untilCell 引用', !/\buntilCell\b/.test(menuBlock.replace(/\/\/[^\n]*/g, '')),
+    menuBlock.replace(/\/\/[^\n]*/g, '').slice(0, 300))
+}
+
 globalThis.setInterval = realSetInterval
 delete globalThis.window
 
