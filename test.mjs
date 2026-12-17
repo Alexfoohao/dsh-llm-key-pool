@@ -1,7 +1,7 @@
 // 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
-import { classifyFailure, daysUntil, formatLocalDate, memberExpiry, memberExpiryFrom, memberPeriod, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
+import { classifyFailure, daysUntil, formatLocalDate, humanSpan, memberExpiry, memberExpiryFrom, memberPeriod, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -215,6 +215,17 @@ check('会员/负数不登记', memberExpiry(-1) === undefined)
   eq('会员/下周同一天算 7 天', daysUntil(memberExpiry('2026-12-17'), now), 7)
   // 上午刚过零点也算今天，不能因为「不到 24 小时」就报 0 天以外的数。
   eq('会员/凌晨也算当天', daysUntil(memberExpiry('2026-12-10'), new Date(2026, 11, 10, 0, 5, 0).getTime()), 0)
+}
+
+// 「还要等多久」这句话：全池都没得派时它进收尾错误，用户和上层都靠它判断。
+// 三档都要对——天、小时、分钟；而且不能出现「0 分钟」这种等于没说的。
+{
+  eq('时长/三天多写成天加小时', humanSpan(307081000), '3 天 13 小时')
+  eq('时长/整整一天不拖小时', humanSpan(86400000), '1 天')
+  eq('时长/一小时整不拖分钟', humanSpan(3600000), '1 小时')
+  eq('时长/一小时多写成小时加分钟', humanSpan(3900000), '1 小时 5 分钟')
+  eq('时长/不足一分钟也说一分钟', humanSpan(5000), '1 分钟')
+  eq('时长/零也至少说一分钟', humanSpan(0), '1 分钟')
 }
 
 // 配置往返：填了日期要跨重启保留，没填就不要凭空造出一个字段。
@@ -596,6 +607,70 @@ async function mountPlugin(config, inners, extra = {}) {
   const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
   const hours = member.coolingSecondsLeft / 3600
   check(`读盘后冷却补到上游时刻（${hours.toFixed(1)} 小时，应 > 24）`, hours > 24, `hours=${hours}`)
+  dispose()
+}
+
+// 3e-3b. 反过来：旧版本把冷却写**长**了的，读盘时要按上游收回来。
+// 2026-12-16 doubao 实测：上游写「weekly quota, reset at 2026-12-21 00:00 +0800」
+// （约 4.56 天后），而 weekly 默认 7 天，旧代码 `Math.max` 取了 7 天，钉到 12-23
+// —— 白等 58.5 小时。这条记录已经落盘，没有新失败就不会重算，必须读盘时收回。
+{
+  const statePath = join(tmp, `repair-long-${Math.random().toString(36).slice(2)}.json`)
+  const longUntil = Date.now() + 7 * 24 * 3600 * 1000
+  const upstreamReset = new Date(Date.now() + 4.5 * 24 * 3600 * 1000).toISOString()
+  writeFileSync(statePath, JSON.stringify({
+    version: 4,
+    pools: {
+      pool: {
+        route: 'pool', displayName: '池子', model: 'm', rotation: false, order: 0,
+        members: [{ label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true }],
+      },
+    },
+    groups: {
+      'pool\u0000a': {
+        kind: 'weekly',
+        blockedUntil: longUntil,
+        message: `429: {"code":"AccountQuotaExceeded","message":"You have exceeded the weekly usage quota. It will reset at ${upstreamReset}."}`,
+      },
+    },
+    cursors: {},
+  }), 'utf8')
+  const { tools, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
+  const hours = member.coolingSecondsLeft / 3600
+  check(`读盘后过长的冷却收到上游时刻（${hours.toFixed(1)} 小时，应约 108 而不是 168）`, hours < 5 * 24, `hours=${hours}`)
+  check(`收回后仍按上游等（${hours.toFixed(1)} 小时，应 > 100）`, hours > 4 * 24, `hours=${hours}`)
+  dispose()
+}
+
+// 3e-3c. 上游文案里读不出恢复时刻，就一个字都不许动。
+// 提前放回一个真没额度的号 = 一整轮正式请求白撞，比多等几小时糟得多。
+{
+  const statePath = join(tmp, `repair-keep-${Math.random().toString(36).slice(2)}.json`)
+  const longUntil = Date.now() + 7 * 24 * 3600 * 1000
+  writeFileSync(statePath, JSON.stringify({
+    version: 4,
+    pools: {
+      pool: {
+        route: 'pool', displayName: '池子', model: 'm', rotation: false, order: 0,
+        members: [{ label: 'a', provider: 'a', model: 'm', keyGroup: 'a', weight: 1, enabled: true }],
+      },
+    },
+    groups: {
+      'pool\u0000a': { kind: 'weekly', blockedUntil: longUntil, message: '429: weekly usage quota exceeded.' },
+    },
+    cursors: {},
+  }), 'utf8')
+  const { tools, dispose } = await mountPlugin(
+    { route: 'pool', statePath, members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('A') },
+  )
+  const member = (await tools.find(t => t.name === 'llm_pool_status').execute({ pool: 'pool' })).members[0]
+  const hours = member.coolingSecondsLeft / 3600
+  check(`读不出上游时刻时不动账本（${hours.toFixed(1)} 小时，应仍是 ~168）`, hours > 6.5 * 24, `hours=${hours}`)
   dispose()
 }
 
@@ -1830,6 +1905,71 @@ function effortInner(script, efforts, defaultEffort) {
 }
 
 
+// 4a-2e. 上游给了恢复时刻，就必须按上游等，不能被默认冷却时长盖过去。
+// 2026-12-16 doubao 实测：上游写「weekly quota, reset at 2026-12-21 00:00 +0800」
+// （距今约 4.56 天），而 weekly 的默认冷却正好 7 天。旧代码写的是
+// `ms = Math.max(ms, fromUpstream)`，max 取了 7 天，把这个号钉到 12-23 02:29 ——
+// 比上游承诺的恢复时刻白等 58.5 小时。默认值只是「上游什么都没说」时的猜测，
+// 一旦上游给了精确时刻，猜测必须让位。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  // 上游恢复时刻必须是「将来」，才能进 resetAt 分支；写成 now+4.5 天并带 +0800 偏移。
+  const fmt0800 = (ms) => {
+    const d = new Date(ms + 8 * 3600 * 1000)
+    const p = n => String(n).padStart(2, '0')
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} +0800`
+  }
+  const target = Date.now() + 4.5 * 24 * 3600 * 1000
+  const before = Date.now()
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: `429: You have exceeded the weekly usage quota. It will reset at ${fmt0800(target)} CST.`,
+  })
+  const until = Date.parse(plugin.snapshot('pool')[0].coolingUntil)
+  // 期望落在 target+60 秒附近（容差 10 分钟，抵掉取整与时区换算）。
+  check('按上游恢复时刻冷却（不是默认 7 天）', Math.abs(until - (target + 60 * 1000)) < 10 * 60 * 1000)
+  check('没有比上游多等两天以上', until < before + 6 * 24 * 3600 * 1000)
+  mounted.dispose()
+}
+
+// 4a-2f. 旧版本按 Math.max 写下的过长冷却，要能被上游的最新时刻收回来。
+// 「冷却只准延长」本来是为了挡住瞬时抖动，但如果它连「上游亲口给的更早时刻」也挡，
+// 那条偏长的记录就永久钉死：每次失败都被 keepPrevious 保回旧时刻，自己走不出来。
+{
+  const mounted = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('pong') },
+  )
+  const { plugin } = mounted
+  const poolSnap = plugin.snapshotAll()[0]
+  const memberSnap = plugin.snapshot('pool')[0]
+  const fmt0800 = (ms) => {
+    const d = new Date(ms + 8 * 3600 * 1000)
+    const p = n => String(n).padStart(2, '0')
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} +0800`
+  }
+  // 先造一条偏长的（上游说 9 天后）冷却。
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: `429: weekly usage quota exceeded, reset at ${fmt0800(Date.now() + 9 * 24 * 3600 * 1000)} CST`,
+  })
+  // 再失败一次，这次上游只说到 3 天后 —— 应当收回到 3 天，而不是保着 9 天。
+  const target = Date.now() + 3 * 24 * 3600 * 1000
+  plugin.cool(poolSnap, memberSnap, 'weekly', {
+    code: 'RATE_LIMIT',
+    message: `429: weekly usage quota exceeded, reset at ${fmt0800(target)} CST`,
+  })
+  const until = Date.parse(plugin.snapshot('pool')[0].coolingUntil)
+  check('上游更早的时刻能收回旧的过长冷却', Math.abs(until - (target + 60 * 1000)) < 10 * 60 * 1000)
+  mounted.dispose()
+}
+
 // 真机上发生过：周额度冷却到 7 号，一次 30 秒超时把它覆盖成「半分钟后可用」，
 // 成员被放回轮转，正式请求连上又是 429。
 {
@@ -2498,6 +2638,10 @@ function assertLegalFailure(failure) {
   check('出口/全冷却时报的是号池自己的原因',
     last.reason.failure.message.includes('没有可用成员') || last.reason.failure.code === 'QUOTA',
     JSON.stringify(last.reason.failure))
+  // 全池都没得派时，这次请求一个上游都没碰到，唯一有用的信息是「还要等多久」。
+  // 少了这句，界面只剩「没有可用成员」，看着像插件坏了，也没法判断该不该重试。
+  check('出口/全冷却时说出还要等多久',
+    /最早 .+后恢复/.test(last.reason.failure.message), last.reason.failure.message)
   dispose()
 }
 

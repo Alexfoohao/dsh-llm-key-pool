@@ -598,6 +598,22 @@ export function daysUntil(untilMs, nowMs) {
 }
 
 /**
+ * 把「还要等多久」写成一句人话：3 天 13 小时 / 2 小时 5 分钟。
+ *
+ * 只对「全池都不可用」那一条收尾错误用。那段文案是用户和 auto-review 都会看到的
+ * 最后一句，光说「没有可用成员」既说不出等多久，也让上层没法判断该不该重试。
+ */
+export function humanSpan(ms) {
+  const totalMinutes = Math.max(1, Math.round(ms / 60000))
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`
+  if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`
+  return `${minutes} 分钟`
+}
+
+/**
  * 从一个成员记录里取出会员相关字段，统一成内存里那一份形状。
  *
  * 三个字段的关系：`memberFrom`（开始日，毫秒）+ `memberPeriod`（month|year）
@@ -1505,8 +1521,12 @@ class KeyPoolAdapter {
     }
 
     const dead = pool.members.filter(member => member.enabled !== false && !this.plugin.available(member.provider))
+    // 全池都没得派时，这次请求一个上游都没碰到，唯一有价值的信息是「还要等多久」。
+    // 不说这个，界面上只剩一句「没有可用成员」，看着像插件坏了而不是额度用尽。
+    const earliest = this.plugin.earliestRecovery(pool)
+    const recoveryHint = earliest === undefined ? '' : `（最早 ${humanSpan(earliest - Date.now())}后恢复）`
     const finalFailure = lastFailure ?? {
-      message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}，其余没有匹配 model "${options.model}" 的成员`,
+      message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}，其余没有匹配 model "${options.model}" 的成员${recoveryHint}`,
       code: 'QUOTA',
     }
     // 最后这条 finish 同样要过出口规范化：lastFailure 来自成员适配器，可能带
@@ -1570,6 +1590,15 @@ export function apply(ctx, rawConfig = {}) {
    *
    * 为什么必须在读盘后立刻做：这些成员到点放回轮转，上游照样 402，白撞一轮。
    * 只改内存不改写法：真正落盘由 persist() 负责，一次性同步完就不再动。
+   *
+   * 第二件事，方向相反但同样必要：**把写得太长的收回来**。0.6.6 及以前按
+   * `Math.max(默认时长, 上游时刻)` 算冷却，weekly 的默认 7 天会盖过上游说的更早
+   * 时刻 —— doubao 实测被钉到 12-23 02:29，而上游原文写的是「reset at 2026-12-21
+   * 00:00:00 +0800」，白等 58.5 小时。算法改对以后，那条已经写进状态文件的偏长
+   * 记录不会自己变短（没有新失败就不重算），用户只会看到号还在被封。
+   *
+   * 两个方向都只信同一件东西：账本里存着的上游原文。读不出恢复时刻就一律不动 ——
+   * 把一个真没额度的号提前放回轮转，代价是一整轮正式请求白撞，比多等几小时糟得多。
    */
   function repairTruncatedCooldowns() {
     const now = Date.now()
@@ -1584,7 +1613,11 @@ export function apply(ctx, rawConfig = {}) {
       const resetAt = resetAtFromMessage(entry.message)
       if (resetAt === undefined || resetAt <= now) continue
       const wanted = Math.min(resetAt + 60_000, now + MAX_TRUSTED_RESET_MS)
-      if (wanted > until) {
+      // 两个方向都纠正，判据是同一个 `wanted`：
+      //   wanted > until → 旧版本按「默认值两倍」截短过，按上游补回来；
+      //   wanted < until → 旧版本按 `Math.max` 让默认时长盖过上游，按上游收回来。
+      // 相等时不动，避免每次读盘都白改一遍。
+      if (wanted !== until) {
         entry.blockedUntil = wanted
         repaired += 1
       }
@@ -2196,6 +2229,25 @@ export function apply(ctx, rawConfig = {}) {
       return plugin.memberState(pool, member) === 'half-open'
     },
     /**
+     * 池里最早恢复的时刻（毫秒）。没有成员在冷却就返回 undefined。
+     *
+     * 只给「全池都没有可用成员」那条收尾错误用：那次请求一个上游都没碰到，用户和
+     * 上层唯一能得到的有效信息就是「还要等多久」。不说这个，界面只剩一句
+     * 「没有可用成员」，看起来像插件坏了。
+     */
+    earliestRecovery(pool) {
+      const now = Date.now()
+      let earliest
+      for (const member of pool.members) {
+        if (member.enabled === false) continue
+        const entry = state.groups[groupKeyOf(pool, member)]
+        if (entry === undefined) continue
+        const until = typeof entry.blockedUntil === 'number' ? entry.blockedUntil : 0
+        if (until > now && (earliest === undefined || until < earliest)) earliest = until
+      }
+      return earliest
+    },
+    /**
      * 一分钟错误率：最近 60 秒内这条线的失败占比超过阈值就不派它。
      *
      * 和冷却的区别很重要：冷却是一次失败后的"停一段"，这里只是"现在这条线在抖，
@@ -2270,6 +2322,9 @@ export function apply(ctx, rawConfig = {}) {
       const group = groupKeyOf(pool, member)
       const now = Date.now()
       let ms = config.cooldown[kind] ?? config.cooldown.other
+      // 上游这次亲口给出的恢复时刻（毫秒时间戳）。它和「默认值猜出来的 ms」不是
+      // 一个可信级别：下面「只准延长」的判断要区别对待，不能让它挡住更精确的信息。
+      let upstreamResetAt = 0
       // 额度类失败优先信上游自己给的恢复时刻：中转站常在 402/429 里写 reset_at，
       // 到点就放回来，比猜"5 小时/7 天"精确。
       //
@@ -2279,12 +2334,21 @@ export function apply(ctx, rawConfig = {}) {
       //   doubao       上游说 12-10 23:59（月额度），被封到 9.6 小时。
       // 三条全是「到点放回轮转 → 上游照样 402/429 → 再进冷却」，白撞一轮还把
       // 一次真请求烧在这条线上。上游既然写了恢复时刻，就按它等；封顶只防荒谬值，
-      // 用 MAX_TRUSTED_RESET_MS（90 天）兜底，并且绝不低于这次本该算出的 ms。
+      // 用 MAX_TRUSTED_RESET_MS（90 天）兜底。
+      //
+      // 这个分支**必须以上游为准**，不能拿默认值去 max。以前写的是 `Math.max(ms, ...)`，
+      // 后果 2026-12 在 doubao 上实测到：上游说「weekly quota，reset at 2026-12-21
+      // 00:00 +0800」（距今约 4.56 天），而 weekly 的默认冷却正好是 7 天，max 取了 7 天，
+      // 把这个号钉到 12-23 02:29 —— 白等 58.5 小时。默认值只是「上游什么都没说」时的
+      // 猜测，一旦上游给了精确时刻，猜测就该让位，否则等得比上游承诺的还久。
+      // `fromUpstream` 已含 +60 秒余量，且被 MAX_TRUSTED_RESET_MS 夹住，
+      // 所以这里的下限天然 >= 60 秒，不会因为上游写出一个近点就疯狂重试。
       if (kind === 'weekly' || kind === 'window' || kind === 'quota' || kind === 'rateLimit' || kind === 'auth') {
         const resetAt = resetAtFromMessage(failure?.message)
         if (resetAt !== undefined && resetAt > now) {
           const fromUpstream = Math.min(resetAt - now + 60_000, MAX_TRUSTED_RESET_MS)
-          ms = Math.max(ms, fromUpstream)
+          ms = fromUpstream
+          upstreamResetAt = resetAt
         }
       }
       // 上游给了 Retry-After 就尊重它，同样不超两倍封顶。
@@ -2299,9 +2363,16 @@ export function apply(ctx, rawConfig = {}) {
       // 整轮就卡在那儿。所以新算出的时长比原有剩余冷却短时，保留原有的那条，
       // 连同它的 kind/code/message 一起保留 —— 否则界面会显示「瞬时抖动」却挂着
       // 一个一周后的恢复时间，自相矛盾。
+      //
+      // 有一个例外：这次失败**自带上游的恢复时刻**（upstreamResetAt > 0）。那时新的
+      // 记录不是猜测，而是上游的最新说法，比旧记录权威。不加这个例外，旧版本按
+      // `Math.max` 写下的那条过长冷却会永久钉住 —— doubao 被钉到 12-23（比上游多
+      // 58.5 小时），之后哪怕采用新算法，失败一次仍会被 keepPrevious 保回 12-23，
+      // 自己永远走不出这个偏长的坑。收紧方向允许被上游覆盖，放宽方向仍然只准延长。
       const previousUntil = typeof previous.blockedUntil === 'number' && previous.blockedUntil > now
         ? previous.blockedUntil
         : 0
+      const upstreamOverrides = upstreamResetAt > 0 && previousUntil > upstreamResetAt + 60_000
       // 统计必须原样带过来。以前这里重建记录时只保留失败字段，导致「攒了九千次
       // 成功、统计里还是 requests=1」这种假数字 —— 统计和冷却账本同住一条记录，
       // 谁重建这条记录，谁就得负责把统计搬过去。
@@ -2324,7 +2395,7 @@ export function apply(ctx, rawConfig = {}) {
         const factor = Math.pow(2, Math.max(0, probeFails - 1))
         effectiveMs = Math.min(ms * factor, Math.max(ms, HALF_OPEN_MAX_BACKOFF_MS))
       }
-      const keepPrevious = previousUntil > now + effectiveMs
+      const keepPrevious = previousUntil > now + effectiveMs && !upstreamOverrides
       state.groups[group] = keepPrevious
         ? {
             ...previous,
