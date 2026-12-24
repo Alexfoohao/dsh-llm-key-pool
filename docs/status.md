@@ -34,8 +34,15 @@ DS Bot 里现在跑的还是 **0.6.8+sumiline.1**（6 天前那版 + 两个本�
 2. `index.js`：仅删掉文件头 UTF-8 BOM，逻辑与上游 0.6.8 一致。
 3. `package.json`：版本号 `0.6.8+sumiline.1`。
 
+## 本次已做（2026-12-24）
+
+- 仓库从 `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` 完整复制到本目录（含 `.git`、`.gitattributes`、`.gitignore`）。
+- 在新目录里把 0.6.9~0.6.11 的改动做了一次**本地提交**：`473941c release: key pool 0.6.11 (0.6.9 + 0.6.10 + 0.6.11)`；随后 `8a60937` 提交了 `AGENTS.md` 与 `docs/status.md`。**未 push、未打 tag、未发版。**
+- 原开发位 `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` 保留原样（仍是未提交工作区），没有改名或加远端。
+
 ## 待用户决定
 
 - 是否把 0.6.11（含 iframe 修补）装进 DS Bot —— 需要重启宿主，需要授权。
-- 是否把 0.6.11 这批改动在本地 git 提交 / 打 tag（已做本地提交，未 push）。见下。
+- 是否打 `v0.6.11` tag / push 到 GitHub / 发版。
 - 4111 端口冲突（新版 DS Bot 与旧版 DeepSeek Harness 同开）怎么处理。
+
