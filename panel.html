@@ -970,6 +970,40 @@ function usageDetail(member) {
   return parts.join(' · ')
 }
 
+/** 对外窗口的显示：按人填的习惯十进制（1000000 → 1M、200000 → 200K），不用 fmtTokens 的 1024 进制。 */
+function fmtWindow(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+  if (value >= 1000000) return `${Math.round(value / 100000) / 10}M`.replace('.0M', 'M')
+  if (value >= 1000) return `${Math.round(value / 100) / 10}K`.replace('.0K', 'K')
+  return String(value)
+}
+
+/** 把「对外上下文窗口」里填的字翻成正整数 token 数；空 → 0（不声明），看不懂 → undefined。 */
+function parseWindowText(text) {
+  const raw = String(text ?? '').trim().replace(/[,，_\s]/g, '').toLowerCase()
+  if (raw === '') return 0
+  const m = /^(\d+(?:\.\d+)?)(k|m|万|亿)?$/.exec(raw)
+  if (m === null) return undefined
+  const unit = { '': 1, k: 1000, m: 1000000, '万': 10000, '亿': 100000000 }[m[2] ?? '']
+  const value = Math.round(Number(m[1]) * unit)
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  return value
+}
+
+/** 卡片头小标：这个池对外报多大窗口、收不收图片。没东西可报就返回空串。 */
+function publicChipText(pool) {
+  const pub = pool.publicInfo ?? {}
+  const window = typeof pub.contextWindow === 'number' && pub.contextWindow > 0
+    ? pub.contextWindow
+    : (typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0 ? pool.declaredContextWindow : undefined)
+  const inputs = Array.isArray(pub.inputModalities)
+    ? pub.inputModalities
+    : (Array.isArray(pool.declaredInputs) ? pool.declaredInputs : [])
+  const image = inputs.includes('image')
+  if (window === undefined && !image) return ''
+  return window === undefined ? '对外 支持图片' : `对外 ${fmtWindow(window)}${image ? ' · 图文' : ''}`
+}
+
 /** 1048576 → 1M；8192 → 8K。 */
 function fmtTokens(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
@@ -1241,6 +1275,15 @@ function renderPool(pool, index, total) {
           title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
         })
         : document.createTextNode(''),
+      // 对外窗口 / 图文：池自己声明的、或者按成员推导出来的对外能力，摆在池头。
+      publicChipText(pool) === ''
+        ? document.createTextNode('')
+        : el('span', {
+          class: 'chip',
+          text: publicChipText(pool),
+          title: `${pool.publicInfo?.source === 'declared' ? '这个池人工声明了对外能力（声明优先）' : '没声明，按成员能力推导出来的对外能力'}`
+            + `${pool.publicInfo?.clamped === true ? `；声明的是 ${fmtWindow(pool.publicInfo.requested)}，被成员真实窗口或配置封顶夹到了 ${fmtWindow(pool.publicInfo.contextWindow)}` : ''}。展开卡片，在底部「对外声明」里改。`,
+        }),
     ]),
     // 下排：左边一行小字说现状，右边一排按钮说能做什么。
     el('div', { class: 'card-bar' }, [
@@ -1865,6 +1908,60 @@ function renderPool(pool, index, total) {
         } catch (e) { event.target.value = pool.model; toast(e.message, true) }
       },
     }),
+    // 对外声明：这个池对外报多大的上下文窗口、收不收图片。留空 = 不声明，按成员自动算。
+    ...(() => {
+      const pub = pool.publicInfo ?? {}
+      const shown = typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0
+        ? pool.declaredContextWindow
+        : (typeof pub.contextWindow === 'number' && pub.contextWindow > 0 ? pub.contextWindow : undefined)
+      const imageOn = Array.isArray(pool.declaredInputs)
+        ? pool.declaredInputs.includes('image')
+        : (Array.isArray(pub.inputModalities) && pub.inputModalities.includes('image'))
+      const declared = typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0 ? pool.declaredContextWindow : undefined
+      const effective = typeof pub.contextWindow === 'number' && pub.contextWindow > 0 ? pub.contextWindow : undefined
+      const clamped = pub.clamped === true && declared !== undefined && effective !== undefined && effective < declared
+      const windowInput = el('input', {
+        type: 'text', class: 'field', placeholder: '如 1M',
+        value: shown === undefined ? '' : String(shown),
+        'aria-label': '对外上下文窗口',
+        title: '这个池对外宣告的上下文窗口（token）。可以填 1000000、1M 或 100万；留空 = 不声明，按成员自己的容量自动算',
+        style: 'width:96px;max-width:96px',
+      })
+      const imageSelect = el('select', { 'aria-label': '对外图片支持', title: '对外是否宣告收图片；选「也收图片」后，带图请求只会派给真能收图的成员' }, [
+        el('option', { value: 'off', text: '只收文字' }),
+        el('option', { value: 'on', text: '也收图片' }),
+      ])
+      imageSelect.value = imageOn ? 'on' : 'off'
+      return [
+        el('span', { class: 'note', text: '对外声明：' }),
+        windowInput,
+        imageSelect,
+        el('button', {
+          text: '应用声明',
+          title: '把这里的窗口和图文选项写进号池，立刻对模型选择器生效',
+          onclick: async () => {
+            const parsed = parseWindowText(windowInput.value)
+            if (parsed === undefined) { toast('窗口要填正整数，比如 1000000 或 1M', true); return }
+            try {
+              await api('/api/pool/declare', {
+                route: pool.route,
+                contextWindow: parsed,
+                inputs: imageSelect.value === 'on' ? ['text', 'image'] : ['text'],
+              })
+              toast('对外声明已应用')
+              await loadState()
+            } catch (e) { toast(e.message, true) }
+          },
+        }),
+        clamped
+          ? el('span', {
+            class: 'chip warn',
+            text: `实际对外 ${fmtWindow(effective)}（被夹小）`,
+            title: `你声明的是 ${String(declared)}，但成员真实能跑的窗口更小（或者配置里封了顶），所以对外只能报 ${String(effective)}`,
+          })
+          : document.createTextNode(''),
+      ]
+    })(),
     dead > 0
       ? el('button', {
         class: 'danger', text: `清理 ${dead} 个失效成员`,

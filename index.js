@@ -498,6 +498,48 @@ function asPositiveNumber(value, fallback) {
 }
 
 /**
+ * 「对外声明」：池卡片上人工填的上下文窗口 / 输入类型，覆盖从成员推出来的值。
+ *
+ * 为什么要让人工声明：DSH 的会话按「池对外报的窗口 × 阈值」决定何时自动压缩。
+ * 成员自己报的窗口未必是用户买到的全部（中转站常只报一半甚至不报）；输入类型也
+ * 一样，上游默认取全员交集，池里只要有一条线没声明支持图片，整个池就收不了图。
+ * 人工声明只影响「对外怎么说」，不改任何成员的真实配置；真实能力另有夹取兜底。
+ *
+ * 只收正有限数（数字，或纯数字字符串 "1000000"）；"1m" 这类简写由界面层解析成数字后再传。
+ */
+function asDeclaredWindow(value) {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim().length > 0 ? Number(value.trim()) : NaN
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined
+}
+
+/** 输入类型只认 text / image，去重并保持顺序；清空 = 未声明。 */
+function asDeclaredInputs(value) {
+  if (!Array.isArray(value)) return undefined
+  const out = []
+  for (const item of value) {
+    const id = typeof item === 'string' ? item.trim().toLowerCase() : ''
+    if ((id === 'text' || id === 'image') && !out.includes(id)) out.push(id)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * 请求里带没带图片。pi-ai / dsh 的 messages 里 content 可以是字符串或块数组，
+ * 图片块是 { type: 'image', ... }。只认这个形状，别的（audio、file）不管。
+ */
+function contentHasImage(messages) {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    const content = message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block?.type === 'image') return true
+    }
+  }
+  return false
+}
+
+/**
  * 把用户填的「会员到期」规范化成一个毫秒时间戳。
  *
  * 为什么要专门做一层：界面上的输入框给人填日期，写进去的必须能跨重启、
@@ -770,6 +812,10 @@ export function resolvePool(raw, index, takenRoutes = new Set()) {
      * 想要分流在池卡片上切一下即可，切回去原来的 weight 配比还在。
      */
     rotation: raw.rotation === true,
+    // 「对外声明」：人工填的对外上下文窗口 / 输入类型。没声明时不带这两个字段，
+    // 对外仍按成员的声明推导（和以前一样）。
+    ...(asDeclaredWindow(raw.declaredContextWindow) === undefined ? {} : { declaredContextWindow: asDeclaredWindow(raw.declaredContextWindow) }),
+    ...(asDeclaredInputs(raw.declaredInputs) === undefined ? {} : { declaredInputs: asDeclaredInputs(raw.declaredInputs) }),
   }
 }
 
@@ -792,6 +838,9 @@ export function resolveConfig(config = {}) {
       members: config.members,
       shareCooldown: config.shareCooldown,
       rotation: config.rotation,
+      shell: config.shell,
+      declaredContextWindow: config.declaredContextWindow,
+      declaredInputs: config.declaredInputs,
     })
   }
   if (Array.isArray(config.pools)) rawPools.push(...config.pools)
@@ -868,6 +917,10 @@ export function resolveConfig(config = {}) {
      * 自动压缩上下文：窗口报 1,000,000 就意味着要长到 80 万 token 才压。
      * 想早点压（留足余量、别撞上游天花板）就在这里封顶，例如 200000。
      * 只往小里封、不往大里抬 —— 抬大了会撑爆真成员。
+     *
+     * 注意：这是「池没有人工声明时」的全局保守默认。池卡片上明确声明了
+     * declaredContextWindow 的，以声明为准（仍受成员真实最小窗口限制）；
+     * 否则人在界面上填了 1M、对外却还报 200K，这个声明开关就白开了。
      */
     contextWindowCap: asPositiveNumber(config.contextWindowCap, undefined),
     /** true = 启动时忽略状态文件里的号池定义，用配置里的重新种一遍。 */
@@ -1120,8 +1173,11 @@ function poolRecord(pool, order) {
     model: pool.model,
     ...(typeof pool.shell === 'string' && pool.shell.length > 0 ? { shell: pool.shell } : {}),
     shareCooldown: pool.shareCooldown === true,
-    rotation: pool.rotation !== false,
+    // 默认按优先级：只有明确存了 true 才算轮流分流。
+    rotation: pool.rotation === true,
     order,
+    ...(asDeclaredWindow(pool.declaredContextWindow) === undefined ? {} : { declaredContextWindow: asDeclaredWindow(pool.declaredContextWindow) }),
+    ...(asDeclaredInputs(pool.declaredInputs) === undefined ? {} : { declaredInputs: asDeclaredInputs(pool.declaredInputs) }),
     members: pool.members.map(member => ({
       label: member.label,
       provider: member.provider,
@@ -1142,7 +1198,9 @@ function poolFromRecord(record) {
     model: asString(record.model, DEFAULT_PUBLIC_MODEL),
     ...(typeof record.shell === 'string' && record.shell.length > 0 ? { shell: record.shell } : {}),
     shareCooldown: record.shareCooldown === true,
-    rotation: record.rotation !== false,
+    rotation: record.rotation === true,
+    ...(asDeclaredWindow(record.declaredContextWindow) === undefined ? {} : { declaredContextWindow: asDeclaredWindow(record.declaredContextWindow) }),
+    ...(asDeclaredInputs(record.declaredInputs) === undefined ? {} : { declaredInputs: asDeclaredInputs(record.declaredInputs) }),
     members: (Array.isArray(record.members) ? record.members : []).map(member => ({
       label: asString(member?.label, String(member?.provider ?? 'member')),
       provider: String(member?.provider ?? ''),
@@ -1358,6 +1416,38 @@ class KeyPoolAdapter {
         return
       }
       candidates = usable
+    }
+    // 图文：请求里带图片时，只派给「声明支持图片」的成员；容量未知/没声明输入的成员照旧
+    // 放行（它们历史上就能收图）。池对外声明了「也收图片」但池里全是纯文字成员时，
+    // 这里会筛空 —— 明确报 UNSUPPORTED_CONTENT，而不是把图丢给纯文字成员白撞一轮。
+    // 注意 UNSUPPORTED_CONTENT 在 CONFIG_CODES 里归 config 类（allowedFails.config=0），
+    // 走正常失败路径会把成员立刻冷却；所以全池不收图必须在派发前拦掉，不碰冷却账本。
+    if (contentHasImage(options.messages)) {
+      const usable = candidates.filter((member) => {
+        const capacity = this.plugin.capacityFor(member)
+        if (capacity === undefined || capacity.unknown === true) return true
+        if (!Array.isArray(capacity.input)) return true
+        return capacity.input.includes('image')
+      })
+      if (usable.length === 0) {
+        // 已经被取消的请求照旧走下面的 ABORTED 分支，不冒充内容错误。
+        if (signal?.aborted) candidates = []
+        else {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'UNSUPPORTED_CONTENT',
+                message: `号池"${pool.route}"里没有任何成员声明支持图片（纯文字成员收不了图）。可以把手动声明里的「也收图片」关掉，或给池里加一条支持图片的线路`,
+              },
+            },
+          }
+          return
+        }
+      } else {
+        candidates = usable
+      }
     }
     const limit = Math.min(this.plugin.maxAttempts(pool), Math.max(1, candidates.length))
     let attempted = 0
@@ -1614,7 +1704,9 @@ export function apply(ctx, rawConfig = {}) {
       model: pool.model,
       ...(pool.shell === undefined ? {} : { shell: pool.shell }),
       shareCooldown: pool.shareCooldown,
-      rotation: pool.rotation !== false,
+      rotation: pool.rotation === true,
+      ...(pool.declaredContextWindow === undefined ? {} : { declaredContextWindow: pool.declaredContextWindow }),
+      ...(pool.declaredInputs === undefined ? {} : { declaredInputs: [...pool.declaredInputs] }),
       members: pool.members.map(member => ({ ...member })),
     }))
   }
@@ -1726,7 +1818,7 @@ export function apply(ctx, rawConfig = {}) {
   const rotationCursor = new Map()
 
   function rotationEnabled(pool) {
-    return pool.rotation !== false
+    return pool.rotation === true
   }
 
   /** 启动时把落盘的游标读回内存；坏值一律归零。 */
@@ -2002,6 +2094,70 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * 池对外宣告的「上下文窗口 / 输入类型」怎么算出来。
+   *
+   * poolModelInfo（真正报给 DSH 的那份）、界面快照、Bot 工具三处共用这一份，
+   * 避免「界面写 1M、实际报 200K」这种口径打架。
+   *
+   * 两条路：
+   *  - 池上有人工声明（declaredContextWindow / declaredInputs）→ 以声明为准。
+   *    窗口只被一道真实能力夹住：成员自己报的最小窗口（成员确实跑不了那么大时
+   *    不能替它吹牛）。夹到了会比声明值小，用 clamped + requested 告诉界面
+   *    「你填的 1M 被夹到了 X」，不假装能跑 1M。输入类型直接按声明报，带图的请求
+   *    由 streamFor 挑成员兜底。
+   *    **配置里的 contextWindowCap 不夹声明值**：cap 是「没声明时替你保守一点」的
+   *    全局默认；池上明确声明的是人对自己这条线路的真实判断，应当压过默认。
+   *    （否则用户在界面上声明了 1M、对外却仍报 200K，等于这个开关没开。）
+   *  - 没声明 → 和以前完全一样：窗口取成员最小（再封顶），输入类型取全员交集。
+   */
+  function publicInfoOf(pool, members) {
+    const list = Array.isArray(members) ? members : pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))
+    const windows = []
+    const inputSets = []
+    for (const member of list) {
+      const capacity = capacityFor(member)
+      const known = capacity !== undefined && capacity.unknown !== true
+      if (known && typeof capacity.contextWindow === 'number' && capacity.contextWindow > 0) windows.push(capacity.contextWindow)
+      if (known && Array.isArray(capacity.input) && capacity.input.length > 0) inputSets.push(capacity.input)
+    }
+    const declaredWindow = asDeclaredWindow(pool.declaredContextWindow)
+    const declaredInputs = asDeclaredInputs(pool.declaredInputs)
+    const cap = config.contextWindowCap
+    const out = {}
+    if (declaredWindow !== undefined) {
+      out.source = 'declared'
+      out.requested = declaredWindow
+      let effective = declaredWindow
+      if (windows.length > 0) effective = Math.min(effective, Math.min(...windows))
+      out.contextWindow = effective
+      if (effective < declaredWindow) out.clamped = true
+    } else if (windows.length > 0) {
+      out.source = 'derived'
+      const smallest = Math.min(...windows)
+      out.contextWindow = typeof cap === 'number' && cap > 0 ? Math.min(smallest, cap) : smallest
+    }
+    if (declaredInputs !== undefined) {
+      out.inputModalities = [...declaredInputs]
+    } else if (inputSets.length > 0) {
+      // 只用"每个成员都声明了"的交集；有成员没声明就不宣称输入类型。
+      const declared = inputSets.length === list.length ? inputSets : []
+      if (declared.length > 0) {
+        const shared = declared.reduce((acc, current) => acc.filter(item => current.includes(item)))
+        out.inputModalities = shared.length > 0 ? shared : ['text']
+      }
+    }
+    return out
+  }
+
+  /** 池上的人工声明（没声明就不带字段），给快照 / 工具 / HTTP 返回用。 */
+  function declarationOf(pool) {
+    return {
+      ...(asDeclaredWindow(pool.declaredContextWindow) === undefined ? {} : { declaredContextWindow: asDeclaredWindow(pool.declaredContextWindow) }),
+      ...(asDeclaredInputs(pool.declaredInputs) === undefined ? {} : { declaredInputs: [...asDeclaredInputs(pool.declaredInputs)] }),
+    }
+  }
+
+  /**
    * 池对外能提供哪些思考档位 = 可用成员的**并集**，但 `off` 有额外门槛：
    * 只有所有声明了档位的可用成员都支持 `off` 时才宣告它。
    *
@@ -2206,40 +2362,27 @@ export function apply(ctx, rawConfig = {}) {
       if (members.length === 0) return {}
       await warmCapacity([pool])
 
-      const windows = []
       const caps = []
-      const inputSets = []
       let everyCapDeclared = true
       for (const member of members) {
         const capacity = capacityFor(member)
         const known = capacity !== undefined && capacity.unknown !== true
-        if (known && typeof capacity.contextWindow === 'number' && capacity.contextWindow > 0) {
-          windows.push(capacity.contextWindow)
-        }
         if (known && typeof capacity.maxTokens === 'number' && capacity.maxTokens > 0) {
           caps.push(capacity.maxTokens)
         } else {
           everyCapDeclared = false
         }
-        if (known && Array.isArray(capacity.input) && capacity.input.length > 0) inputSets.push(capacity.input)
       }
 
       const info = {}
-      if (windows.length > 0) {
-        const smallest = Math.min(...windows)
-        const cap = config.contextWindowCap
-        // 封顶只影响"什么时候开始压缩"，不影响真实可用量；取小更安全。
-        info.context = { contextWindow: typeof cap === 'number' && cap > 0 ? Math.min(smallest, cap) : smallest }
+      // 对外窗口 / 输入类型：人工声明优先，其次按成员推导（含封顶与夹取），三处共用一份。
+      const pub = publicInfoOf(pool, members)
+      if (typeof pub.contextWindow === 'number' && pub.contextWindow > 0) {
+        // 形状必须是 dsh 认的嵌套 context.contextWindow（见上面的说明）。
+        info.context = { contextWindow: pub.contextWindow }
       }
       if (everyCapDeclared && caps.length === members.length) info.defaultMaxTokens = Math.min(...caps)
-      if (inputSets.length > 0) {
-        // 只用"每个成员都声明了"的交集；有成员没声明就不宣称输入类型。
-        const declared = inputSets.length === members.length ? inputSets : []
-        if (declared.length > 0) {
-          const shared = declared.reduce((acc, current) => acc.filter(item => current.includes(item)))
-          info.inputModalities = shared.length > 0 ? shared : ['text']
-        }
-      }
+      if (Array.isArray(pub.inputModalities) && pub.inputModalities.length > 0) info.inputModalities = pub.inputModalities
 
       // 推理档位：每个成员都支持的档位才算池支持。
       const reasoning = aggregateReasoning(members)
@@ -2924,7 +3067,10 @@ export function apply(ctx, rawConfig = {}) {
           shellTitle: shellTitleOf(shellKeyOf(pool)),
           shareCooldown: pool.shareCooldown === true,
           // 轮转开关要进快照：面板与工具能直接看见当前是分流还是顺序模式。
-          rotation: pool.rotation !== false,
+          rotation: pool.rotation === true,
+          // 人工「对外声明」：原始值 + 实际对外会怎么报（含夹取结果）。没声明就不带前两项。
+          ...declarationOf(pool),
+          publicInfo: publicInfoOf(pool, pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))),
           registered: registeredRoutes.includes(pool.route),
           readyCount: ready.length,
           coolingCount: cooling.length,
@@ -3130,6 +3276,10 @@ export function apply(ctx, rawConfig = {}) {
         model: asString(model, source?.model ?? DEFAULT_PUBLIC_MODEL),
         ...(source?.shell === undefined ? {} : { shell: source.shell }),
         shareCooldown: source?.shareCooldown === true,
+        // 新建默认按优先级；从已有池复制时把它的调度方式、对外声明一起抄过来。
+        rotation: source?.rotation === true,
+        ...(asDeclaredWindow(source?.declaredContextWindow) === undefined ? {} : { declaredContextWindow: asDeclaredWindow(source?.declaredContextWindow) }),
+        ...(asDeclaredInputs(source?.declaredInputs) === undefined ? {} : { declaredInputs: asDeclaredInputs(source?.declaredInputs) }),
         members: nextMembers,
       }
       pools.push(pool)
@@ -3205,11 +3355,11 @@ export function apply(ctx, rawConfig = {}) {
       persist()
       return { route, shareCooldown: pool.shareCooldown }
     },
-    /** 开关轮转分流（默认开）。关掉就等于回到"永远从第 1 位试"的旧行为。 */
+    /** 开关轮转分流（默认关 = 按优先级，永远先试第 1 位）；true 才是轮流分流。 */
     setRotation(route, on) {
       const pool = poolOf(route)
       if (pool === undefined) throw new Error(`没有号池 "${route}"`)
-      pool.rotation = on !== false
+      pool.rotation = on === true
       rotationCursor.delete(route)
       if (state.cursors !== undefined) delete state.cursors[route]
       persist()
@@ -3224,6 +3374,49 @@ export function apply(ctx, rawConfig = {}) {
       else pool.shell = clean
       persist()
       return { route, shell: shellKeyOf(pool), shellTitle: shellTitleOf(shellKeyOf(pool)) }
+    },
+    /**
+     * 人工「对外声明」：池对外报的上下文窗口 / 输入类型。
+     * contextWindow 传空 / 0 / null = 清除窗口声明；inputs 传空数组 = 清除输入声明。
+     * 声明优先于配置里的 contextWindowCap；只有成员真实最小窗口比声明更小时才会被夹小。
+     */
+    setDeclaration(route, patch = {}) {
+      const pool = poolOf(route)
+      if (pool === undefined) throw new Error(`没有号池 "${route}"`)
+      if (patch === null || typeof patch !== 'object') throw new Error('声明内容格式不对')
+      if ('contextWindow' in patch) {
+        const raw = patch.contextWindow
+        if (raw === null || raw === undefined || raw === '' || raw === 0 || raw === '0') {
+          delete pool.declaredContextWindow
+        } else {
+          const value = typeof raw === 'number' ? raw : Number(String(raw).trim())
+          if (!Number.isFinite(value) || value <= 0) throw new Error('对外上下文窗口要填正整数（token 数），例如 1000000')
+          pool.declaredContextWindow = Math.trunc(value)
+        }
+      }
+      if ('inputs' in patch) {
+        const inputs = patch.inputs === null || patch.inputs === undefined ? undefined : asDeclaredInputs(patch.inputs)
+        if (patch.inputs !== null && patch.inputs !== undefined && Array.isArray(patch.inputs) && patch.inputs.length > 0 && inputs === undefined) {
+          throw new Error('输入类型只认 text 和 image')
+        }
+        if (inputs === undefined) delete pool.declaredInputs
+        else pool.declaredInputs = inputs
+      }
+      persist()
+      // 对外宣告变了：让 DSH 重新问一遍这个池的模型信息（和改对外模型号同一个入口）。
+      const handle = handles.get(route)
+      if (handle !== undefined && typeof handle.replace === 'function') {
+        try {
+          handle.replace([route])
+        } catch (error) {
+          plugin.log('warn', `更新对外声明失败：${error?.message ?? error}`)
+        }
+      }
+      return {
+        route,
+        ...declarationOf(pool),
+        publicInfo: publicInfoOf(pool, pool.members.filter(member => member.enabled !== false && plugin.available(member.provider))),
+      }
     },
     replaceMembers(route, members) {
       const pool = poolOf(route)
@@ -3961,6 +4154,15 @@ export function apply(ctx, rawConfig = {}) {
         case '/api/pool/shell':
           sendJson(res, 200, { ok: true, result: ops.setShell(String(body.route ?? ''), body.shell) })
           return
+        case '/api/pool/declare':
+          sendJson(res, 200, {
+            ok: true,
+            result: ops.setDeclaration(String(body.route ?? ''), {
+              ...('contextWindow' in body ? { contextWindow: body.contextWindow } : {}),
+              ...('inputs' in body ? { inputs: body.inputs } : {}),
+            }),
+          })
+          return
         case '/api/member/add':
           sendJson(res, 200, {
             ok: true,
@@ -4096,6 +4298,11 @@ export function apply(ctx, rawConfig = {}) {
             shellTitle: pool.shellTitle,
             registered: pool.registered,
             shareCooldown: pool.shareCooldown,
+            rotation: pool.rotation,
+            // 「对外声明」的原始值（没声明就没有这两个字段）+ 实际对外会报成什么。
+            ...(pool.declaredContextWindow === undefined ? {} : { declaredContextWindow: pool.declaredContextWindow }),
+            ...(pool.declaredInputs === undefined ? {} : { declaredInputs: pool.declaredInputs }),
+            publicInfo: pool.publicInfo,
             ready: pool.readyCount,
             cooling: pool.coolingCount,
             dead: pool.deadCount,
@@ -4210,7 +4417,7 @@ export function apply(ctx, rawConfig = {}) {
 
     define({
       name: 'llm_pool_edit',
-      description: '改一个号池：改名、改"冷却是否与其他池共享"、开关轮转分流、整表替换成员（含顺序）、或者删掉这个号池。默认开轮转：每个请求把轮到的成员转成第一位，负载平均分到每条活着的线上；关掉就回到"永远先试第 1 位"。',
+      description: '改一个号池：改名、改"冷却是否与其他池共享"、开关轮转分流、设置对外声明（上下文窗口 / 图片支持）、整表替换成员（含顺序）、或者删掉这个号池。默认按优先级：永远先试第 1 位，用不了才往后；rotation=true 才轮流分流，每个请求把轮到的成员转成第一位。',
       parameters: {
         type: 'object',
         properties: {
@@ -4219,15 +4426,16 @@ export function apply(ctx, rawConfig = {}) {
           model: { type: 'string', description: '对外的模型编号（池只暴露这一个号；改它会让原来指向旧号的会话需要重新选一次）' },
           shell: { type: 'string', description: '壳子名（纯界面分组，不影响路由）；空串表示恢复按路由自动归组' },
           shareCooldown: { type: 'boolean', description: 'true = 这个池与同 keyGroup 的其他池共享冷却；默认 false，各记各的' },
-          rotation: { type: 'boolean', description: 'true = 开轮转分流（默认）；false = 永远从第 1 位开始试' },
+          rotation: { type: 'boolean', description: 'true = 开轮转分流（每个请求换一条线，按权重分份额）；false（默认）= 按优先级，永远从第 1 位开始试' },
+          declaredContextWindow: { type: 'number', description: '池对外宣告的上下文窗口（token 数，如 1000000）。不填/0 = 清掉声明、按成员自己报的最小窗口算（并受 contextWindowCap 封顶）。声明优先于 contextWindowCap，但仍不会超过成员真实的最小窗口' },
+          declaredInputs: { type: 'array', items: { type: 'string' }, description: '池对外宣告的输入类型，只认 text / image。例如 ["text","image"] 表示对外支持图片；空数组 = 清掉声明（回到成员交集）' },
           members: {
             type: 'array',
             description: '整表替换成员，顺序即优先级：每项 { provider, model, label?, keyGroup?, enabled?, reasoningEffort?, weight? }。weight 是轮转时当头的份数，默认 1；额度小的线写 0.5，主力写 2',
             items: { type: 'object' },
           },
-          reasoningLabel: { type: 'string', description: '要改思考档位的成员标签（配合 reasoningEffort）' },
-          reasoningEffort: { type: 'string', description: '这个成员的默认思考档位（如 off/low/medium/high）；空串表示清掉，跟随服务商默认' },
           reasoningLabel: { type: 'string', description: '要改哪个成员的默认档位（配合 reasoningEffort）' },
+          reasoningEffort: { type: 'string', description: '这个成员的默认思考档位（如 off/low/medium/high）；空串表示清掉，跟随服务商默认' },
           weightLabel: { type: 'string', description: '要改哪个成员的轮转权重（配合 weight）' },
           weight: { type: 'number', description: '轮转权重：一次完整轮转里当头几次。默认 1；额度小的线 0.5，主力 2。范围 0.1~10' },
           priorityLabel: { type: 'string', description: '要改哪个成员的优先级（配合 priority）' },
@@ -4270,6 +4478,13 @@ export function apply(ctx, rawConfig = {}) {
         if (typeof args?.shell === 'string') {
           ops.setShell(pool.route, args.shell)
           changes.push('shell')
+        }
+        if (args?.declaredContextWindow !== undefined || args?.declaredInputs !== undefined) {
+          ops.setDeclaration(pool.route, {
+            ...(args?.declaredContextWindow !== undefined ? { contextWindow: args.declaredContextWindow } : {}),
+            ...(args?.declaredInputs !== undefined ? { inputs: args.declaredInputs } : {}),
+          })
+          changes.push('declaration')
         }
         if (typeof args?.reasoningLabel === 'string' && args.reasoningLabel.length > 0) {
           ops.setMemberReasoning(pool.route, args.reasoningLabel, args.reasoningEffort)

@@ -492,6 +492,61 @@ window.__ModuleLoader__.load({
       return String(value)
     }
 
+    /**
+     * 对外窗口的显示：按人填的习惯用十进制（1000000 → 1M、200000 → 200K），
+     * 不用 fmtTokens 的 1024 进制 —— 否则人填 1M 会被显示成「976.6K」，像是填错了。
+     * 成员自己报的容量（例如 1048576）在这里也显示成 1M，两边口径一致。
+     */
+    function fmtWindow(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+      if (value >= 1000000) return `${Math.round(value / 100000) / 10}M`.replace('.0M', 'M')
+      if (value >= 1000) return `${Math.round(value / 100) / 10}K`.replace('.0K', 'K')
+      return String(value)
+    }
+
+    /**
+     * 把人在「对外上下文窗口」里填的字翻成正整数 token 数：
+     *   空 → 0（＝不声明，按成员能力自动推导）
+     *   "1000000" / "1,000,000" / "1M" / "1m" / "1000K" / "100万" → 数字
+     * 看不懂 → undefined（界面当场提示，不提交）。设计师不用自己数零。
+     */
+    function parseWindowText(text) {
+      const raw = String(text ?? '').trim().replace(/[,，_\s]/g, '').toLowerCase()
+      if (raw === '') return 0
+      const m = /^(\d+(?:\.\d+)?)(k|m|万|亿)?$/.exec(raw)
+      if (m === null) return undefined
+      const unit = { '': 1, k: 1000, m: 1000000, '万': 10000, '亿': 100000000 }[m[2] ?? '']
+      const value = Math.round(Number(m[1]) * unit)
+      if (!Number.isFinite(value) || value <= 0) return undefined
+      return value
+    }
+
+    /**
+     * 卡片头上的「对外窗口 · 图文」小标：把池对外宣告的东西摆到明面上。
+     * 以前只写在成员悬停里（成员报多少），现在池自己也可以声明，所以池头要有自己的一行。
+     */
+    function publicChip(pool) {
+      const pub = pool.publicInfo ?? {}
+      const window = typeof pub.contextWindow === 'number' && pub.contextWindow > 0
+        ? pub.contextWindow
+        : (typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0 ? pool.declaredContextWindow : undefined)
+      const inputs = Array.isArray(pub.inputModalities)
+        ? pub.inputModalities
+        : (Array.isArray(pool.declaredInputs) ? pool.declaredInputs : [])
+      const image = inputs.includes('image')
+      if (window === undefined && !image) return null
+      const label = window === undefined
+        ? '对外 支持图片'
+        : `对外 ${fmtWindow(window)}${image ? ' · 图文' : ''}`
+      const clamped = pub.clamped === true && typeof pub.requested === 'number' && pub.requested !== window
+      return h('span', {
+        className: 'klp-chip',
+        title: `${pub.source === 'declared' ? '这个池人工声明了对外能力（声明优先）' : '没声明，按成员能力推导出来的对外能力'}`
+          + `${clamped ? `；声明的是 ${fmtWindow(pub.requested)}，被成员真实窗口夹到了 ${fmtWindow(window)}` : ''}。`
+          + '展开卡片，在底部「对外声明」里改。',
+      }, label)
+    }
+
     /** 一份统计（成员或池级）折算成界面要的几样数；全空返回 null。 */
     function figures(usage) {
       if (usage === undefined || usage === null) return null
@@ -887,6 +942,71 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 对外声明：这个池对外报多大的上下文窗口、收不收图片。
+     *
+     * 为什么不跟着成员自动走就完了：成员报多少、有没有报，各家不一样；转卖线的元数据
+     * 常常写小了或者干脆没写。池的主人知道自己买的是 1M、也知道自己会不会发图，所以
+     * 让人能明确声明一次。声明优先（包括优先于配置里的全局 contextWindowCap），但窗口
+     * 仍然会被成员真实最小窗口夹住 —— 界面会如实说「被夹到了多少」，不假装能跑。
+     */
+    function DeclarationEditor(props) {
+      const pool = props.pool
+      const pub = pool.publicInfo ?? {}
+      const shown = typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0
+        ? pool.declaredContextWindow
+        : (typeof pub.contextWindow === 'number' && pub.contextWindow > 0 ? pub.contextWindow : undefined)
+      const [draft, update, reset] = useDraft(shown === undefined ? '' : String(shown))
+      const [imageOn, setImageOn] = React.useState(
+        Array.isArray(pool.declaredInputs)
+          ? pool.declaredInputs.includes('image')
+          : Array.isArray(pub.inputModalities) && pub.inputModalities.includes('image'),
+      )
+      const [bad, setBad] = React.useState(false)
+
+      const submit = () => {
+        const parsed = parseWindowText(draft)
+        if (parsed === undefined) { setBad(true); return }
+        setBad(false)
+        const body = { contextWindow: parsed, inputs: imageOn ? ['text', 'image'] : ['text'] }
+        props.onApply(body)
+      }
+
+      const effective = typeof pub.contextWindow === 'number' && pub.contextWindow > 0 ? pub.contextWindow : undefined
+      const declared = typeof pool.declaredContextWindow === 'number' && pool.declaredContextWindow > 0 ? pool.declaredContextWindow : undefined
+      const clamped = pub.clamped === true && declared !== undefined && effective !== undefined && effective < declared
+
+      return h('span', { className: 'klp-row' },
+        h('span', { className: 'klp-note' }, '对外声明：'),
+        h('input', {
+          className: 'klp-input',
+          'aria-label': '对外上下文窗口',
+          title: '这个池对外宣告的上下文窗口（token）。可以填 1000000、1M 或 100万；留空 = 不声明，按成员自己的容量自动算。声明优先于配置里的全局封顶，但不会超过成员真实的最小窗口',
+          placeholder: '如 1M',
+          style: { width: 98 },
+          value: draft,
+          onChange: event => { setBad(false); update(event.target.value) },
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') submit()
+            if (event.key === 'Escape') { reset(); setBad(false); event.currentTarget.blur() }
+          },
+        }),
+        sel(imageOn ? 'on' : 'off', [{ value: 'off', label: '只收文字' }, { value: 'on', label: '也收图片' }], (value) => { setImageOn(value === 'on') }, 120, '对外图片支持'),
+        btn('应用声明', submit, {
+          title: '把这里的窗口和图文选项写进号池，立刻对模型选择器生效',
+        }),
+        bad
+          ? h('span', { className: 'klp-chip klp-bad' }, '窗口要填正整数，比如 1000000 或 1M')
+          : null,
+        clamped
+          ? h('span', {
+            className: 'klp-chip klp-warn',
+            title: '你声明的是 ' + String(declared) + '，但池里有成员真实能跑的窗口更小（' + String(effective) + '），所以对外只能报小的那个。可以调小声明，或把那个小窗口的成员换掉',
+          }, `实际对外 ${fmtWindow(effective)}（被夹小）`)
+          : null,
+      )
+    }
+
     function PoolCard(props) {
       const pool = props.pool
       // 默认收起：只留一行概要，点箭头才展开成员表。
@@ -1009,6 +1129,7 @@ window.__ModuleLoader__.load({
               title: '池对外宣告的思考档位（所有可用成员的并集）；会话里选了档位，只派给声明支持该档的成员，没声明档位的成员用默认档参与、不被打回',
             }, `思考 ${pool.reasoning.efforts.map(item => item.id).join('/')}`)
             : null,
+          publicChip(pool),
         ),
         // 第二行：左边一行小字说现状，右边一排按钮说能做什么。两端对齐，
         // 不再是「摘要独占一行贴左、按钮独占一行贴右」中间留一片空白。
@@ -1432,6 +1553,10 @@ window.__ModuleLoader__.load({
           h(ModelEditor, {
             value: pool.model,
             onSave: (model) => props.run(() => request('/api/pool/model', { route: pool.route, model })),
+          }),
+          h(DeclarationEditor, {
+            pool,
+            onApply: (body) => props.run(() => request('/api/pool/declare', { route: pool.route, ...body })),
           }),
           dead > 0
             ? btn(`清理 ${dead} 个失效成员`, () => props.run(() => request('/api/pool/prune', { route: pool.route })), {

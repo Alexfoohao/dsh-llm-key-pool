@@ -1196,7 +1196,7 @@ async function mountPlugin(config, inners, extra = {}) {
     }),
     prepareCall: async (provider, model) => ({
       model: { provider, id: model, name: model },
-      stream: () => okInner('A')(),
+      stream: () => okInner('A').stream(),
     }),
   }
   const { tools } = await mountPlugin({ route: 'pool', members: [{ provider: 'a', model: 'm' }] }, { a: inner })
@@ -1347,9 +1347,9 @@ async function mountPlugin(config, inners, extra = {}) {
     }),
     prepareCall: async (provider, model) => ({
       model: { provider, id: model, name: model },
-      stream: () => okInner('A')(),
+      stream: () => okInner('A').stream(),
     }),
-    stream: () => okInner('A')(),
+    stream: () => okInner('A').stream(),
   })
 
   const { tools } = await mountPlugin(
@@ -1450,16 +1450,16 @@ async function mountPlugin(config, inners, extra = {}) {
     resolveModel: async (provider, model) => ({
       provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }] },
     }),
-    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
-    stream: () => okInner('A')(),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
   }
   const noReasoning = {
     providerInfo: p => ({ id: p, name: p }),
     providerRetryPolicy: () => undefined,
     listModels: async () => [],
     resolveModel: async (provider, model) => ({ provider, id: model, name: model, reasoning: false }),
-    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
-    stream: () => okInner('A')(),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
   }
   const { tools } = await mountPlugin(
     { route: 'pool', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
@@ -1515,8 +1515,8 @@ async function mountPlugin(config, inners, extra = {}) {
     providerRetryPolicy: () => undefined,
     listModels: async () => [],
     resolveModel: async (provider, model) => ({ provider, id: model, name: model, reasoning: { efforts: [{ id: 'low' }] } }),
-    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A')() }),
-    stream: () => okInner('A')(),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
   }
   const { tools } = await mountPlugin(
     { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
@@ -3055,6 +3055,385 @@ function assertLegalFailure(failure) {
   eq('写盘/flush 后用量统计读得回来', raw.groups['pool\u0000a']?.stats?.requests, 1)
   eq('写盘/flush 后输入 token 读得回来', raw.groups['pool\u0000a']?.stats?.input, 10)
   dispose()
+}
+
+// 18. 对外声明：人工填的上下文窗口 / 输入类型（图文）
+//     以前池对外报多少，全看成员自己报什么、再取最小 / 交集；现在用户可以明确声明
+//     「对外 1M、也收图片」，声明优先，但窗口不能超过成员真实的最小窗口，也不能超过
+//     配置里的 contextWindowCap。带图请求只派给声明支持图片的成员。
+{
+  const ok = resolvePool({
+    route: 'p', declaredContextWindow: 1000000, declaredInputs: ['text', 'image', 'image'],
+    members: [{ provider: 'a', model: 'm' }],
+  }, 0)
+  eq('声明/窗口读得进来', ok.declaredContextWindow, 1000000)
+  eq('声明/输入类型去重保序', ok.declaredInputs.join(','), 'text,image')
+  const junk = resolvePool({
+    route: 'p', declaredContextWindow: '一百万', declaredInputs: ['audio', 'video'],
+    members: [{ provider: 'a', model: 'm' }],
+  }, 0)
+  check('声明/坏窗口当没填', junk.declaredContextWindow === undefined)
+  check('声明/只认 text 和 image', junk.declaredInputs === undefined)
+  const mixedInputs = resolvePool({
+    route: 'p', declaredInputs: ['text', 'audio', 'image'],
+    members: [{ provider: 'a', model: 'm' }],
+  }, 0)
+  eq('声明/不认识的输入类型直接忽略', mixedInputs.declaredInputs.join(','), 'text,image')
+  const cleared = resolvePool({ route: 'p', declaredContextWindow: 0, declaredInputs: [], members: [{ provider: 'a', model: 'm' }] }, 0)
+  check('声明/0 和空数组等于清除', cleared.declaredContextWindow === undefined && cleared.declaredInputs === undefined)
+  const top = resolveConfig({
+    route: 'p', declaredContextWindow: 400000, declaredInputs: ['text', 'image'],
+    members: [{ provider: 'a', model: 'm' }],
+  })
+  eq('声明/顶层单池配置也认', top.pools[0].declaredContextWindow, 400000)
+  eq('声明/顶层单池配置的输入类型', top.pools[0].declaredInputs.join(','), 'text,image')
+  const untouched = resolvePool({ route: 'p', members: [{ provider: 'a', model: 'm' }] }, 0)
+  check('声明/旧池不写就没有字段', untouched.declaredContextWindow === undefined && untouched.declaredInputs === undefined)
+}
+
+// 18a. 对外报的窗口：声明优先；被成员真实最小窗口夹住；cap 仍然生效
+{
+  const inner = (window, inputs) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model,
+      ...(window === undefined ? {} : { context: { contextWindow: window } }),
+      ...(inputs === undefined ? {} : { inputModalities: inputs }),
+    }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
+  })
+
+  // 成员都报 1M：声明 1M 照报 1M（这就是用户要的场景）
+  const one = await mountPlugin(
+    { route: 'pool', model: 'DeepseekOGM', declaredContextWindow: 1000000, members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(1000000, ['text']) },
+  )
+  const oneInfo = await one.registered.get('pool').adapter.resolveModel('pool', 'DeepseekOGM')
+  eq('声明/成员报 1M 就对外报 1M', oneInfo.context?.contextWindow, 1000000)
+  const oneSnap = await one.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明/快照里带原始声明值', oneSnap.pools[0].declaredContextWindow, 1000000)
+  eq('声明/快照里的实际对外窗口', oneSnap.pools[0].publicInfo?.contextWindow, 1000000)
+  eq('声明/快照标明来源是声明', oneSnap.pools[0].publicInfo?.source, 'declared')
+  check('声明/没被夹就不带 clamped', oneSnap.pools[0].publicInfo?.clamped === undefined)
+
+  // 成员真实只有 200K：声明 1M 也只报 200K，并标出被夹了
+  const small = await mountPlugin(
+    { route: 'pool', model: 'X', declaredContextWindow: 1000000, members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: inner(1000000, ['text']), b: inner(200000, ['text']) },
+  )
+  const smallInfo = await small.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/声明大于成员真实窗口时夹到最小值', smallInfo.context?.contextWindow, 200000)
+  const smallSnap = await small.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明/夹住后标 clamped', smallSnap.pools[0].publicInfo?.clamped, true)
+  eq('声明/夹住后带 requested 让界面能解释', smallSnap.pools[0].publicInfo?.requested, 1000000)
+  eq('声明/夹住后的实际窗口', smallSnap.pools[0].publicInfo?.contextWindow, 200000)
+
+  // 配置里 contextWindowCap 只是「没声明时」的全局保守默认；人明确声明了 1M 就以声明为准。
+  // 否则线上 cordis 里的 contextWindowCap: 200000 会让界面填 1M 变成摆设。
+  const capped = await mountPlugin(
+    { route: 'pool', model: 'X', contextWindowCap: 200000, declaredContextWindow: 1000000, members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(1000000, ['text']) },
+  )
+  const cappedInfo = await capped.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/声明优先于全局 cap', cappedInfo.context?.contextWindow, 1000000)
+  const cappedSnap = await capped.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明/没被夹不带 clamped', cappedSnap.pools[0].publicInfo?.clamped, undefined)
+
+  // 没声明时 cap 照旧封顶（原行为一分不变）
+  const capOnly = await mountPlugin(
+    { route: 'pool', model: 'X', contextWindowCap: 200000, members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(1000000, ['text']) },
+  )
+  const capOnlyInfo = await capOnly.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/没声明时 cap 照旧封顶', capOnlyInfo.context?.contextWindow, 200000)
+
+  // 声明了 1M、但成员真实只有 200K：成员窗口仍然夹得住（不能替真成员吹牛）
+  const declaredBig = await mountPlugin(
+    { route: 'pool', model: 'X', declaredContextWindow: 1000000, members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(200000, ['text']) },
+  )
+  const declaredBigInfo = await declaredBig.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/成员只有 200K 时声明 1M 仍被夹', declaredBigInfo.context?.contextWindow, 200000)
+
+  // 没声明：原逻辑一分不变
+  const derived = await mountPlugin(
+    { route: 'pool', model: 'X', members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(1000000, ['text']) },
+  )
+  const derivedInfo = await derived.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/没声明按成员推导', derivedInfo.context?.contextWindow, 1000000)
+  const derivedSnap = await derived.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明/没声明来源是推导', derivedSnap.pools[0].publicInfo?.source, 'derived')
+  check('声明/没声明快照不带 declared 字段', derivedSnap.pools[0].declaredContextWindow === undefined && derivedSnap.pools[0].declaredInputs === undefined)
+
+  // 容量完全读不到 + 有声明：照声明报（用户自己知道买的是多少），不编造夹取
+  const unknown = await mountPlugin(
+    { route: 'pool', model: 'X', declaredContextWindow: 500000, members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(undefined, undefined) },
+  )
+  const unknownInfo = await unknown.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('声明/成员读不到容量时按声明报', unknownInfo.context?.contextWindow, 500000)
+}
+
+// 18b. 对外输入类型：没声明仍取全员交集；声明「也收图片」就照报
+{
+  const inner = (inputs) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, inputModalities: inputs }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
+  })
+  const members = [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }]
+  const inners = { a: inner(['text', 'image']), b: inner(['text']) }
+  const plain = await mountPlugin({ route: 'pool', model: 'X', members }, inners)
+  const plainInfo = await plain.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('图文/没声明时取交集，只剩文字', (plainInfo.inputModalities || []).join(','), 'text')
+  eq('图文/没声明时 listModels 也不报图片', (await plain.registered.get('pool').adapter.listModels('pool'))[0].inputModalities.join(','), 'text')
+
+  const declared = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text', 'image'], members }, inners,
+  )
+  const declaredInfo = await declared.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('图文/声明后对外报支持图片', (declaredInfo.inputModalities || []).join(','), 'text,image')
+  const advertised = await declared.registered.get('pool').adapter.listModels('pool')
+  eq('图文/声明后模型列表也带图片', (advertised[0].inputModalities || []).join(','), 'text,image')
+  const snap = await declared.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('图文/快照里能看见声明的输入类型', (snap.pools[0].declaredInputs || []).join(','), 'text,image')
+  eq('图文/快照 publicInfo 里也带', (snap.pools[0].publicInfo?.inputModalities || []).join(','), 'text,image')
+
+  // 只声明文字：哪怕成员都能收图，对外也只报文字
+  const textOnly = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text'], members: [{ provider: 'a', model: 'm' }] },
+    { a: inner(['text', 'image']) },
+  )
+  const textOnlyInfo = await textOnly.registered.get('pool').adapter.resolveModel('pool', 'X')
+  eq('图文/声明只收文字时不报图片', (textOnlyInfo.inputModalities || []).join(','), 'text')
+}
+
+// 18c. 带图请求：只派给声明支持图片的成员；全池纯文字时明确报错且不冷却成员
+{
+  const sink = []
+  const receiver = (label, window, inputs) => ({
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model,
+      ...(window === undefined ? {} : { context: { contextWindow: window } }),
+      ...(inputs === undefined ? {} : { inputModalities: inputs }),
+    }),
+    prepareCall: async (provider, model) => ({
+      model: { provider, id: model, name: model },
+      stream: () => { sink.push(label); return okInner(label).stream() },
+    }),
+    stream: () => { sink.push(label); return okInner(label).stream() },
+  })
+  const imageMessages = [{ role: 'user', content: [{ type: 'text', text: '这是什么' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'xx' } }] }]
+
+  const mixed = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text', 'image'], members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: receiver('A', 200000, ['text']), b: receiver('B', 200000, ['text', 'image']) },
+  )
+  const mixedAdapter = mixed.registered.get('pool').adapter
+  // 真实链路里 dsh 先 resolveModel 再 stream；这一步会把成员的容量读进来。
+  await mixedAdapter.resolveModel('pool', 'X')
+  sink.length = 0
+  const mixedChunks = await collect(mixedAdapter.stream({ provider: 'pool', model: 'X', messages: imageMessages }))
+  eq('图文请求/跳过纯文字成员，派给能收图的', textOf(mixedChunks), 'B')
+  eq('图文请求/纯文字成员一次都没被调用', sink.join(','), 'B')
+
+  // 纯文字的请求照旧从第 1 位开始
+  sink.length = 0
+  const textChunks = await collect(mixedAdapter.stream({ provider: 'pool', model: 'X', messages: [{ role: 'user', content: '你好' }] }))
+  eq('纯文字请求/仍按优先级派给第 1 位', textOf(textChunks), 'A')
+  eq('纯文字请求/只调用第 1 位', sink.join(','), 'A')
+
+  // 容量未知的成员照旧放行（历史上就能收图，不能因为读不到元数据就拒绝）
+  const unknown = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text', 'image'], members: [{ provider: 'a', model: 'm' }] },
+    { a: receiver('A', undefined, undefined) },
+  )
+  await unknown.registered.get('pool').adapter.resolveModel('pool', 'X')
+  sink.length = 0
+  const unknownChunks = await collect(unknown.registered.get('pool').adapter.stream({ provider: 'pool', model: 'X', messages: imageMessages }))
+  eq('图文请求/容量未知的成员照旧放行', textOf(unknownChunks), 'A')
+
+  // 全池都是纯文字成员：带图请求明确报 UNSUPPORTED_CONTENT，且没有把任何成员打进冷却
+  const plain = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text', 'image'], members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    { a: receiver('A', 200000, ['text']), b: receiver('B', 200000, ['text']) },
+  )
+  const plainAdapter = plain.registered.get('pool').adapter
+  await plainAdapter.resolveModel('pool', 'X')
+  sink.length = 0
+  const badChunks = await collect(plainAdapter.stream({ provider: 'pool', model: 'X', messages: imageMessages }))
+  const badLast = badChunks.at(-1)
+  eq('图文请求/全池不收图时以 finish 收尾', badLast.type, 'finish')
+  eq('图文请求/错误码是 UNSUPPORTED_CONTENT', badLast.reason?.failure?.code, 'UNSUPPORTED_CONTENT')
+  check('图文请求/没有调用任何成员', sink.length === 0, sink.join(','))
+  check('图文请求/文案说清池里没有成员支持图片', /图片/.test(badLast.reason?.failure?.message ?? ''), badLast.reason?.failure?.message)
+  eq('图文请求/只有这一条 finish，没有重试', badChunks.filter(c => c.type === 'finish').length, 1)
+  const after = await plain.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const m0 = after.pools[0].members
+  check('图文请求/成员没有被打进冷却', m0.every(m => m.cooling !== true && m.ready === true), JSON.stringify(m0.map(m => ({ ready: m.ready, cooling: m.cooling }))))
+  // 同一个池发纯文字请求照常能用
+  sink.length = 0
+  const okChunks = await collect(plainAdapter.stream({ provider: 'pool', model: 'X', messages: [{ role: 'user', content: '文字' }] }))
+  eq('图文请求/报错后池照常可用', textOf(okChunks), 'A')
+
+  // 带图 + 已取消：照旧报 ABORTED，不冒充内容错误
+  const aborted = await mountPlugin(
+    { route: 'pool', model: 'X', declaredInputs: ['text', 'image'], members: [{ provider: 'a', model: 'm' }] },
+    { a: receiver('A', 200000, ['text']) },
+  )
+  await aborted.registered.get('pool').adapter.resolveModel('pool', 'X')
+  const controller = new AbortController()
+  controller.abort()
+  const abortedChunks = await collect(aborted.registered.get('pool').adapter.stream({ provider: 'pool', model: 'X', messages: imageMessages, signal: controller.signal }))
+  eq('图文请求/已取消时仍报 ABORTED', abortedChunks.at(-1).reason?.failure?.code, 'ABORTED')
+  eq('图文请求/已取消时 kind 是 aborted', abortedChunks.at(-1).reason?.kind, 'aborted')
+}
+
+// 18d. 声明的增删改：工具 / 复制池 / 重启读回
+{
+  const path = join(tmp, 'declare-roundtrip.json')
+  const inner = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({ provider, id: model, name: model, context: { contextWindow: 1000000 }, inputModalities: ['text'] }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
+  }
+  const first = await mountPlugin(
+    { statePath: path, route: 'pool', displayName: '主池', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }] },
+    { a: inner },
+  )
+  const edit = first.tools.find(t => t.name === 'llm_pool_edit')
+  const edited = await edit.execute({ pool: 'pool', declaredContextWindow: 1000000, declaredInputs: ['text', 'image'] })
+  check('声明工具/changed 里记了 declaration', edited.result.changed.includes('declaration'), edited.result.changed.join(','))
+  const afterEdit = await first.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明工具/窗口写进去了', afterEdit.pools[0].declaredContextWindow, 1000000)
+  eq('声明工具/输入类型写进去了', (afterEdit.pools[0].declaredInputs || []).join(','), 'text,image')
+  eq('声明工具/立刻对外生效', (await first.registered.get('pool').adapter.resolveModel('pool', 'DeepseekOGM')).inputModalities.join(','), 'text,image')
+  first.plugin.flush()
+  const onDisk = JSON.parse(readFileSync(path, 'utf8')).pools.pool
+  eq('声明落盘/窗口', onDisk.declaredContextWindow, 1000000)
+  eq('声明落盘/输入类型', onDisk.declaredInputs.join(','), 'text,image')
+  eq('声明落盘/调度默认按优先级存成 false', onDisk.rotation, false)
+  first.dispose()
+
+  // 重启：同一份状态文件重新装一遍，声明还在
+  const second = await mountPlugin(
+    { statePath: path, route: 'pool', displayName: '主池', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }] },
+    { a: inner },
+  )
+  const reloaded = await second.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('声明重启/窗口读回来', reloaded.pools[0].declaredContextWindow, 1000000)
+  eq('声明重启/输入类型读回来', (reloaded.pools[0].declaredInputs || []).join(','), 'text,image')
+  eq('声明重启/对外仍报声明值', (await second.registered.get('pool').adapter.resolveModel('pool', 'DeepseekOGM')).inputModalities.join(','), 'text,image')
+
+  // 复制池：声明和调度方式一起抄过去
+  const edit2 = second.tools.find(t => t.name === 'llm_pool_edit')
+  await edit2.execute({ pool: 'pool', rotation: true })
+  const made = await second.tools.find(t => t.name === 'llm_pool_create').execute({ name: '副本', from: 'pool' })
+  const list2 = await second.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const copy = list2.pools.find(pool => pool.route === made.route)
+  eq('复制池/声明窗口跟着复制', copy?.declaredContextWindow, 1000000)
+  eq('复制池/输入类型跟着复制', (copy?.declaredInputs || []).join(','), 'text,image')
+  eq('复制池/轮流分流跟着复制', copy?.rotation, true)
+
+  // 新建池（不从别的池复制）：默认按优先级
+  const fresh = await mountPlugin({ route: 'pool', members: [{ provider: 'a', model: 'm' }] }, { a: inner })
+  const created = await fresh.tools.find(t => t.name === 'llm_pool_create').execute({ name: '新的', members: [{ provider: 'a', model: 'm' }] })
+  const list3 = await fresh.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const newPool = list3.pools.find(pool => pool.route === created.route)
+  eq('新建池/默认按优先级（不是轮流分流）', newPool?.rotation, false)
+  check('新建池/没有声明字段', newPool?.declaredContextWindow === undefined && newPool?.declaredInputs === undefined)
+
+  // 清除声明：传 0 / 空数组 → 回到按成员推导
+  const edit3 = second.tools.find(t => t.name === 'llm_pool_edit')
+  await edit3.execute({ pool: 'pool', declaredContextWindow: 0, declaredInputs: [] })
+  const cleared = await second.tools.find(t => t.name === 'llm_pool_list').execute({})
+  const main = cleared.pools.find(pool => pool.route === 'pool')
+  check('清除声明/窗口和输入类型都清掉了', main?.declaredContextWindow === undefined && main?.declaredInputs === undefined, JSON.stringify({ w: main?.declaredContextWindow, i: main?.declaredInputs }))
+  eq('清除声明/回到按成员推导', main?.publicInfo?.source, 'derived')
+  eq('清除声明/对外输入类型回到交集', (await second.registered.get('pool').adapter.resolveModel('pool', 'DeepseekOGM')).inputModalities.join(','), 'text')
+  second.plugin.flush()
+  const clearedDisk = JSON.parse(readFileSync(path, 'utf8')).pools.pool
+  check('清除声明/盘上也不再带这两个字段', clearedDisk.declaredContextWindow === undefined && clearedDisk.declaredInputs === undefined)
+  second.dispose()
+}
+
+// 18e. 管理页接口 POST /api/pool/declare：界面上的「应用声明」就走它
+{
+  const port = 4198
+  const inner = {
+    providerInfo: p => ({ id: p, name: p }),
+    providerRetryPolicy: () => undefined,
+    listModels: async () => [],
+    resolveModel: async (provider, model) => ({
+      provider, id: model, name: model, context: { contextWindow: 1000000 }, inputModalities: ['text'],
+    }),
+    prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
+    stream: () => okInner('A').stream(),
+  }
+  const { dispose } = await mountPlugin(
+    { route: 'pool', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+    { a: inner },
+  )
+  await new Promise(resolve => setTimeout(resolve, 300))
+  const base = `http://127.0.0.1:${port}`
+  const post = (path, body) => fetch(`${base}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const info0 = await (await fetch(`${base}/api/modelinfo`)).json()
+  eq('声明接口/没声明前只报文字', (info0.resolved?.inputModalities || []).join(','), 'text')
+
+  const set = await (await post('/api/pool/declare', { route: 'pool', contextWindow: 1000000, inputs: ['text', 'image'] })).json()
+  eq('声明接口/设置成功', set.ok, true)
+  eq('声明接口/返回声明窗口', set.result.declaredContextWindow, 1000000)
+  eq('声明接口/返回实际对外窗口', set.result.publicInfo?.contextWindow, 1000000)
+  eq('声明接口/返回输入类型', (set.result.publicInfo?.inputModalities || []).join(','), 'text,image')
+
+  const stateJson = await (await fetch(`${base}/api/state`)).json()
+  const pool = stateJson.pools[0]
+  eq('声明接口/状态接口里看得见声明窗口', pool.declaredContextWindow, 1000000)
+  eq('声明接口/状态接口里 publicInfo 来源是声明', pool.publicInfo?.source, 'declared')
+  eq('声明接口/advertised 仍是那一个对外模型号', (stateJson.advertised?.pool || []).join(','), 'DeepseekOGM')
+
+  const info1 = await (await fetch(`${base}/api/modelinfo`)).json()
+  eq('声明接口/modelinfo 报 1M', info1.resolved?.context?.contextWindow, 1000000)
+  eq('声明接口/modelinfo 的压缩判断用的是声明后的窗口', info1.compaction?.contextWindow, 1000000)
+  eq('声明接口/modelinfo 报支持图片', (info1.resolved?.inputModalities || []).join(','), 'text,image')
+
+  // 字符串形式的数字也认（界面输入框传上来就是字符串）
+  const asText = await (await post('/api/pool/declare', { route: 'pool', contextWindow: '800000', inputs: ['text'] })).json()
+  eq('声明接口/字符串数字认', asText.result?.declaredContextWindow, 800000)
+  eq('声明接口/改成只收文字后不再报图片', (asText.result?.publicInfo?.inputModalities || []).join(','), 'text')
+
+  // 坏值被拒，且不覆盖原来的声明
+  const bad = await post('/api/pool/declare', { route: 'pool', contextWindow: '一百万' })
+  eq('声明接口/坏窗口返回 400', bad.status, 400)
+  const still = await (await fetch(`${base}/api/state`)).json()
+  eq('声明接口/坏值不改掉已有声明', still.pools[0].declaredContextWindow, 800000)
+
+  // 清除：空串 / 0 / 空数组 / null
+  const cleared = await (await post('/api/pool/declare', { route: 'pool', contextWindow: '', inputs: [] })).json()
+  eq('声明接口/清除成功', cleared.ok, true)
+  check('声明接口/清除后不再有声明字段', cleared.result?.declaredContextWindow === undefined && cleared.result?.declaredInputs === undefined)
+  eq('声明接口/清除后回到推导', cleared.result?.publicInfo?.source, 'derived')
+
+  const missing = await post('/api/pool/declare', { route: '没有这个池', contextWindow: 1000 })
+  eq('声明接口/池不存在返回 400', missing.status, 400)
+
+  dispose()
+  await new Promise(resolve => setTimeout(resolve, 100))
 }
 
 rmSync(tmp, { recursive: true, force: true })

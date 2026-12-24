@@ -12,8 +12,8 @@
 ## 硬规则
 
 1. **文件只落在 `H:\AAAAAAAAAAAAAAAAA` 下。** 本项目在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool`；
-   临时对比文件用 `H:\AAAAAAAAAAAAAAAAA\DS工作区\_kpdiff` 这类短命目录，用完即删；
-   日志放 `H:\AAAAAAAAAAAAAAAAA\.build\keypool\`（该目录需要一次授权或由用户创建）。
+   临时文件只放 `H:\AAAAAAAAAAAAAAAAA\DS工作区\.tmp\`（用完即删，不要在工作区根下另建目录，园丁会巡检）；
+   日志放 `H:\AAAAAAAAAAAAAAAAA\.build\keypool\`（需要时自建）。
 2. **不读写 DS Bot 的 secrets、凭证库、host 状态文件**；`H:\AAAAAAAAAAAAAAAAA\DSWork\llm-key-pool.json` 是号池状态，
    排障可读，改动走插件自己的接口或界面，不手改。
 3. **不碰 Sumiline 和其他 Bot 的工作区。**
@@ -37,7 +37,7 @@ node test-updater.mjs
 ## 已知坑
 
 - DS Bot 设置页主页面 CSP 不允许 `fetch http://127.0.0.1:4111`，上游 0.6.x 的 `client.js`
-  直接 fetch 会被拦；现装的 `0.6.8+sumiline.1` 用 iframe 内嵌面板绕过。**升级上游版本时这条修补会丢，
+  直接 fetch 会被拦；本地修补版（`0.7.0+sumiline.2`）用 iframe 内嵌面板绕过。**升级上游版本时这条修补会丢，
   必须一起带上。**
 - 管理页端口 4111 写死在默认配置里，多个实例（新版 DS Bot / 旧版 DeepSeek Harness）同时开会抢端口。
 - 上游 `client.js` / `index.js` 历史上带 UTF-8 BOM，`package.json` 也曾经带 BOM 导致严格 JSON 解析失败；发布前检查 BOM。

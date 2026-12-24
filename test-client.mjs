@@ -653,6 +653,188 @@ if (providerSelect !== undefined) {
   render(Component)
 }
 
+// ---- 对外声明：上下文窗口 / 图文 ----
+// 用户的原话：「我给的模型是 1M 上下文，现在号池对外好像不是 1M」「想新增一个号池对外
+// 输出的上下文声明与图文支持」。这里钉住：池头能把对外能力说出来、展开后能改，
+// 改了真的 POST /api/pool/declare，看不懂的窗口不提交。
+{
+  frames.clear()
+  render(Component)
+  await settle()
+  const pool0 = state.pools[0]
+  const saved = {
+    publicInfo: pool0.publicInfo,
+    declaredContextWindow: pool0.declaredContextWindow,
+    declaredInputs: pool0.declaredInputs,
+  }
+  const expandAll = async (root) => {
+    for (const arrow of findAll(root, node => node.type === 'button' && buttonText(node) === '▸')) arrow.props.onClick()
+    await settle()
+    return render(Component)
+  }
+  const windowInputOf = root => findAll(root, node => node.type === 'input' && node.props['aria-label'] === '对外上下文窗口')[0]
+  const imageSelectOf = root => findAll(root, node => node.type === 'select' && node.props['aria-label'] === '对外图片支持')[0]
+
+  // 1) 老状态：没有 publicInfo、也没声明 → 不出「对外 …」小标；展开后仍有声明控件，初值为空
+  let t = await expandAll(render(Component))
+  check('没声明也没对外窗口时不出「对外」小标', !/对外 \d/.test(textsOf(t).join(' ')), textsOf(t).join(' ').slice(0, 200))
+  let winInput = windowInputOf(t)
+  check('展开后有「对外上下文窗口」输入框', winInput !== undefined)
+  if (winInput !== undefined) check('没声明时窗口框是空的', winInput.props.value === '', String(winInput.props.value))
+  const imgSel0 = imageSelectOf(t)
+  check('展开后有「对外图片支持」下拉', imgSel0 !== undefined)
+  if (imgSel0 !== undefined) {
+    const opts = findAll(imgSel0, node => node.type === 'option').map(o => o.props.value)
+    check('图片下拉只有只收文字 / 也收图片两项', opts.join(',') === 'off,on', opts.join(','))
+    check('没声明时默认「只收文字」', imgSel0.props.value === 'off', String(imgSel0.props.value))
+  }
+  check('有「应用声明」按钮', findButton(t, '应用声明') !== undefined)
+
+  // 2) 声明 1M + 图文 → 池头出现「对外 1M · 图文」
+  pool0.declaredContextWindow = 1000000
+  pool0.declaredInputs = ['text', 'image']
+  pool0.publicInfo = { source: 'declared', requested: 1000000, contextWindow: 1000000, inputModalities: ['text', 'image'] }
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  const chipWithDecl = findAll(t, node => node.type === 'span' && typeof node.props?.className === 'string'
+    && node.props.className.split(' ').includes('klp-chip') && textsOf(node).join('').includes('对外 1M'))
+  check('声明后池头有「对外 1M · 图文」小标', chipWithDecl.length >= 1 && textsOf(chipWithDecl[0]).join('').includes('图文'),
+    textsOf(t).join(' ').slice(0, 300))
+  winInput = windowInputOf(t)
+  check('声明后窗口框回填声明值', winInput !== undefined && winInput.props.value === '1000000', String(winInput?.props.value))
+  check('声明后图片下拉回填「也收图片」', imageSelectOf(t)?.props.value === 'on', String(imageSelectOf(t)?.props.value))
+
+  // 3) 被成员真实窗口 / 配置封顶夹住：池头报实际值，声明控件旁明说「被夹小」
+  pool0.publicInfo = { source: 'declared', requested: 1000000, contextWindow: 200000, clamped: true, inputModalities: ['text'] }
+  pool0.declaredInputs = ['text']
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  const cardText = textsOf(t).join(' ')
+  check('被夹住时池头报实际对外窗口', /对外 200K/.test(cardText), cardText.slice(0, 300))
+  check('被夹住时不再宣称图文', !cardText.includes('对外 200K · 图文'), cardText.slice(0, 300))
+  check('被夹住时声明控件旁标明被夹小', cardText.includes('实际对外 200K（被夹小）'), cardText.slice(0, 600))
+  check('被夹住时窗口框仍显示人填的声明值', windowInputOf(t)?.props.value === '1000000', String(windowInputOf(t)?.props.value))
+
+  // 4) 真的改：窗口填 1M、选「也收图片」→ 点「应用声明」→ POST /api/pool/declare
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  winInput = windowInputOf(t)
+  winInput.props.onChange({ target: { value: '1M' } })
+  t = render(Component)
+  imageSelectOf(t).props.onChange({ target: { value: 'on' } })
+  t = render(Component)
+  let before = calls.length
+  findButton(t, '应用声明').props.onClick()
+  await settle()
+  let posts = calls.slice(before).filter(c => c.url.endsWith('/api/pool/declare') && c.method === 'POST')
+  check('点「应用声明」发了 POST /api/pool/declare', posts.length === 1, JSON.stringify(posts.map(p => p.body)))
+  if (posts.length > 0) {
+    const body = JSON.parse(posts[0].body)
+    eq('声明带上池路由', body.route, 'pool')
+    eq('「1M」翻成 1000000', body.contextWindow, 1000000)
+    eq('「也收图片」翻成 text,image', (body.inputs || []).join(','), 'text,image')
+  }
+
+  // 5) 800K / 100万 也认得；空 = 清除（0）
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  windowInputOf(t).props.onChange({ target: { value: '800K' } })
+  t = render(Component)
+  before = calls.length
+  findButton(t, '应用声明').props.onClick()
+  await settle()
+  posts = calls.slice(before).filter(c => c.url.endsWith('/api/pool/declare'))
+  check('「800K」翻成 800000', posts.length === 1 && JSON.parse(posts[0].body).contextWindow === 800000, posts.map(p => p.body).join(' '))
+
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  windowInputOf(t).props.onChange({ target: { value: '100万' } })
+  t = render(Component)
+  before = calls.length
+  findButton(t, '应用声明').props.onClick()
+  await settle()
+  posts = calls.slice(before).filter(c => c.url.endsWith('/api/pool/declare'))
+  check('「100万」翻成 1000000', posts.length === 1 && JSON.parse(posts[0].body).contextWindow === 1000000, posts.map(p => p.body).join(' '))
+
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  windowInputOf(t).props.onChange({ target: { value: '' } })
+  t = render(Component)
+  imageSelectOf(t).props.onChange({ target: { value: 'off' } })
+  t = render(Component)
+  before = calls.length
+  findButton(t, '应用声明').props.onClick()
+  await settle()
+  posts = calls.slice(before).filter(c => c.url.endsWith('/api/pool/declare'))
+  const clearBody = posts.length === 1 ? JSON.parse(posts[0].body) : null
+  check('留空 = 清除声明（传 0）', clearBody !== null && clearBody.contextWindow === 0, JSON.stringify(clearBody))
+  check('选「只收文字」传 text', clearBody !== null && (clearBody.inputs || []).join(',') === 'text', JSON.stringify(clearBody))
+
+  // 6) 看不懂的窗口：当场提示，不发请求
+  frames.clear()
+  render(Component)
+  await settle()
+  t = await expandAll(render(Component))
+  windowInputOf(t).props.onChange({ target: { value: '一百万' } })
+  t = render(Component)
+  before = calls.length
+  findButton(t, '应用声明').props.onClick()
+  await settle()
+  t = render(Component)
+  check('看不懂的窗口不发请求', calls.slice(before).filter(c => c.url.endsWith('/api/pool/declare')).length === 0)
+  check('看不懂的窗口当场给提示', textsOf(t).join(' ').includes('窗口要填正整数'), textsOf(t).join(' ').slice(0, 400))
+  windowInputOf(t).props.onChange({ target: { value: '1000000' } })
+  t = render(Component)
+  check('改了窗口后错误提示消失', !textsOf(t).join(' ').includes('窗口要填正整数'))
+
+  // 7) 没声明但有推导出来的对外窗口：池头照样报，只是来源不同
+  frames.clear()
+  render(Component)
+  await settle()
+  delete pool0.declaredContextWindow
+  delete pool0.declaredInputs
+  pool0.publicInfo = { source: 'derived', contextWindow: 1048576, inputModalities: ['text', 'image'] }
+  t = await expandAll(render(Component))
+  check('没声明时池头也报推导出来的对外窗口', textsOf(t).join(' ').includes('对外 1M · 图文'), textsOf(t).join(' ').slice(0, 300))
+  check('没声明时窗口框回填推导值', windowInputOf(t)?.props.value === '1048576', String(windowInputOf(t)?.props.value))
+  check('没声明时图片下拉回填推导的图文能力', imageSelectOf(t)?.props.value === 'on', String(imageSelectOf(t)?.props.value))
+
+  // 8) 老面板（panel.html）同样要有：池头小标 + 底部声明控件 + 调同一个接口
+  {
+    const panel = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
+    check('面板调 /api/pool/declare', /\/api\/pool\/declare/.test(panel))
+    check('面板有「对外声明」控件', panel.includes('对外声明'))
+    check('面板有「应用声明」按钮', panel.includes('应用声明'))
+    check('面板有「对外上下文窗口」输入', panel.includes('对外上下文窗口'))
+    check('面板有「对外图片支持」下拉', panel.includes('对外图片支持'))
+    check('面板识别 1M / 万 这类写法', /function parseWindowText\(/.test(panel))
+    check('面板池头也有对外窗口小标', /function publicChipText\(/.test(panel) && /publicChipText\(pool\)/.test(panel))
+  }
+  {
+    const clientSrc = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+    check('client.js 有 parseWindowText', /function parseWindowText\(/.test(clientSrc))
+    check('client.js 池头有公开能力小标', /function publicChip\(/.test(clientSrc) && /publicChip\(pool\)/.test(clientSrc))
+    check('client.js 调 /api/pool/declare', /\/api\/pool\/declare/.test(clientSrc))
+  }
+
+  // 复原夹具，后面的用例按原样跑
+  if (saved.publicInfo === undefined) delete pool0.publicInfo; else pool0.publicInfo = saved.publicInfo
+  if (saved.declaredContextWindow === undefined) delete pool0.declaredContextWindow; else pool0.declaredContextWindow = saved.declaredContextWindow
+  if (saved.declaredInputs === undefined) delete pool0.declaredInputs; else pool0.declaredInputs = saved.declaredInputs
+}
+
 // ---- 接口挂了 → 有提示 ----
 {
   frames.clear()

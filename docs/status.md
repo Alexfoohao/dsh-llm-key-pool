@@ -1,48 +1,62 @@
-# KeyPool 现状（2026-12-24）
+# KeyPool 现状（2026-12-24 晚）
 
 ## 结论一句话
 
-最新版是 **0.6.11**，在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool`（本目录，带完整 git 历史）。
-四套自测全绿：`test.mjs` 512 / `test-client.mjs` 262 / `test-040.mjs` 30 / `test-updater.mjs` 90，0 失败。
-DS Bot 里现在跑的还是 **0.6.8+sumiline.1**（6 天前那版 + 两个本地补丁）。
+最新是 **0.7.0+sumiline.2**（本地修补版），在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool`（本目录，带完整 git 历史）。
+四套自测全绿：`test.mjs` 597 / `test-client.mjs` 300 / `test-040.mjs` 30 / `test-updater.mjs` 90，0 失败。
+DS Bot 里现在跑的还是旧版（0.6.8+sumiline.1 起，**未安装新版**；安装要用户授权 + 重启）。
 
 ## 版本地图
 
 | 位置 | 版本 | 说明 |
 |---|---|---|
-| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.6.11（工作区）** | 本次落版的项目目录，自源码仓库完整复制（含 `.git`）；HEAD 提交仍是 `c80a12f` 0.6.8，0.6.9~0.6.11 的改动原先一直没提交 |
+| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.7.0+sumiline.2（工作区）** | 本次落版的项目目录；本轮改动已本地提交（不 push） |
 | `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` | 0.6.11（工作区） | 原开发位，保留未动 |
 | `H:\Apps\Deepseek\Work\dsh-llm-key-pool-0.3.0` | 0.3.0 | 11-30 的中间存档 |
 | `H:\Apps\Deepseek\plugins\llm-key-pool` | 0.2.0 | 用户指出的最旧安装位（11-29），无 git |
-| DS Bot profile 安装位 | 0.6.8+sumiline.1 | 大肥鱼的本地修补版 |
+| DS Bot profile 安装位 | 0.6.8+sumiline.1 起 | 未安装新版 |
 
-## 0.6.9 ~ 0.6.11 改了什么（原本都未提交）
+## 0.7.0+sumiline.2 改了什么（本轮）
 
-- **0.6.9**：全池耗尽时补两个结构化信号 `status: 503`、`providerRetryAfterMs`；`code` 仍为 `QUOTA`。
-- **0.6.10**：
-  - 一个成员都没试就被取消（abort）时，回 `ABORTED` + `kind: 'aborted'`，不再误报 `QUOTA 503` 让上层反复重试。
-  - 删掉收尾文案里那句不实的「其余没有匹配 model 的成员」。
-- **0.6.11**：修 DSH 0.3 下「还有活线却报没有可用成员」。根因：DSH 会把池宣告的 `defaultEffort` 填进请求，
-  旧逻辑把并集里的 `off` 当池默认，但只有豆包类成员支持 `off`，它一冷却就把请求筛空。
-  修法：`off` 与默认档必须全员（所有声明了档位的启用成员）支持才宣告，否则不宣告默认，各成员走自己默认。
+- **新增「对外声明（上下文窗口 / 图文）」**：
+  - 池卡片头小标：「对外 1M · 图文」（推导来的也显示；被夹住时显示实际值）。
+  - 池卡片底部（展开后）「对外声明」：窗口输入 + 「只收文字 / 也收图片」下拉 + 「应用声明」按钮；
+    `1000000` / `1M` / `100万` / `800K` 都认，留空 = 清除声明，坏值当场提示不提交。
+  - 声明优先于 `contextWindowCap`；但仍被成员真实最小窗口夹住（界面写「实际对外 200K（被夹小）」）。
+  - 带图请求只派给 `capacity.input` 含 `image` 的成员（容量未知的放行）；全池不能收图时以
+    `UNSUPPORTED_CONTENT` 收尾，不冷却、不重试；纯文字请求照旧。
+  - 接口：`POST /api/pool/declare`；工具：`llm_pool_edit` 的 `declaredContextWindow` / `declaredInputs`；
+    `llm_pool_list` 返回 `declared*` 与 `publicInfo`（`source`、`clamped`、`requested`、实际 `contextWindow` / `inputModalities`）。
+  - 两个界面都做了：设置页 `client.js`（`DeclarationEditor` / `publicChip` / `fmtWindow` / `parseWindowText`）与独立管理页 `panel.html`。
+- **顺手修掉的不一致**：`llm_pool_edit` 重复的 `reasoningLabel`；`rotation` 默认值说明统一为「默认按优先级（false）」；
+  `llm_pool_create` 复制时带上 `rotation` 与声明；顶层单池配置补回 `shell`。
+- **测试**：`test.mjs` 597（+85）、`test-client.mjs` 300（+38），其余 30 / 90 未变。
 
-## 本机安装版（0.6.8+sumiline.1）相对上游 0.6.8 的本地修补
+## 线上之前「对外不是 1M」的原因（重要）
 
-1. `client.js`：新增 `FrameSection`，把设置页的号池区块从「React 直接 fetch 4111」改成
-   `<iframe src="http://127.0.0.1:4111/">`。原因：DS Bot 主页面 CSP 只放行 `frame-src http://127.0.0.1:*`，
-   不放行 `connect-src` 到 4111。**上游 0.6.11 的 `client.js` 没有这个 iframe 修补** —— 直接升级会让设置页里的号池面板被 CSP 拦掉。
-2. `index.js`：仅删掉文件头 UTF-8 BOM，逻辑与上游 0.6.8 一致。
-3. `package.json`：版本号 `0.6.8+sumiline.1`。
+- 真实状态里成员报的是 1,000,000，但线上 profile 的 `cordis.patch.yml` 第 30 行写着 `contextWindowCap: 200000`。
+  这个封顶把对外窗口压到 200K；dsh 的自动压缩按「窗口 × 比例」算，所以约 16 万 token 就压缩。
+- 本版处理：**声明优先于 cap**。用户只要在号池卡片「对外声明」里填 1M 点「应用声明」，对外就报 1M
+  （前提：成员真实窗口 ≥ 1M）。也可以顺手把 profile 里的 `contextWindowCap` 注释掉，或改大；
+  那属于 live profile 配置，按技能约定不手改，需要用户授权/由用户在界面改。
+- 仓库自带的 `cordis.patch.yml` 里 cap 保留 200000（给没声明的人一个保守默认），并加了注释说明「声明优先」。
 
-## 本次已做（2026-12-24）
+## 历史（0.6.9 ~ 0.6.11）
 
-- 仓库从 `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` 完整复制到本目录（含 `.git`、`.gitattributes`、`.gitignore`）。
-- 在新目录里把 0.6.9~0.6.11 的改动做了一次**本地提交**：`473941c release: key pool 0.6.11 (0.6.9 + 0.6.10 + 0.6.11)`；随后 `8a60937` 提交了 `AGENTS.md` 与 `docs/status.md`。**未 push、未打 tag、未发版。**
-- 原开发位 `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` 保留原样（仍是未提交工作区），没有改名或加远端。
+- **0.6.9**：全池耗尽补 `status: 503`、`providerRetryAfterMs`（`code` 仍 `QUOTA`）。
+- **0.6.10**：一成员未试就 abort → `ABORTED` + `kind: 'aborted'`；删掉不实的「其余没有匹配 model 的成员」。
+- **0.6.11**：修 DSH 0.3 下「还有活线却报没有可用成员」（`off` 与默认档需全员支持才宣告）。
+
+## 本机安装版（0.6.8+sumiline.1 起）的本地修补
+
+1. `client.js`：`FrameSection` 把设置页号池区块改成 `<iframe src="http://127.0.0.1:4111/">`（主页面 CSP 不放行
+   `connect-src` 到 4111，只放行 `frame-src http://127.0.0.1:*`）。上游 0.6.11 没有这个修补。
+2. `index.js`：删 UTF-8 BOM 等；`+sumiline` 版本带自动更新拒绝保护（会整包覆盖、抹掉修补）。
+3. `package.json`：版本号 `…+sumiline.N`。
 
 ## 待用户决定
 
-- 是否把 0.6.11（含 iframe 修补）装进 DS Bot —— 需要重启宿主，需要授权。
-- 是否打 `v0.6.11` tag / push 到 GitHub / 发版。
+- 是否把 `0.7.0+sumiline.2` 装进 DS Bot（`plugin_manager` 安装需授权；装完要重启宿主，时机由用户定）。
+- 是否动 profile 里 live 的 `cordis.patch.yml` 的 `contextWindowCap: 200000`（不改也行：声明优先已生效）。
+- 是否打 tag / push 到 GitHub / 发版（远端 `github.com/Alexfoohao/dsh-llm-key-pool`）。
 - 4111 端口冲突（新版 DS Bot 与旧版 DeepSeek Harness 同开）怎么处理。
-
