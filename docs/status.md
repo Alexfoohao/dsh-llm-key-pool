@@ -10,7 +10,7 @@ DS Bot 里现在跑的还是旧版（0.6.8+sumiline.1 起，**未安装新版**�
 
 | 位置 | 版本 | 说明 |
 |---|---|---|
-| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.7.0+sumiline.2（工作区）** | 本次落版的项目目录；本轮改动已本地提交（不 push） |
+| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.7.0+sumiline.2** | 本次落版的项目目录；本轮改动已本地提交 `39aa1bf`（不 push、未打 tag） |
 | `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` | 0.6.11（工作区） | 原开发位，保留未动 |
 | `H:\Apps\Deepseek\Work\dsh-llm-key-pool-0.3.0` | 0.3.0 | 11-30 的中间存档 |
 | `H:\Apps\Deepseek\plugins\llm-key-pool` | 0.2.0 | 用户指出的最旧安装位（11-29），无 git |
