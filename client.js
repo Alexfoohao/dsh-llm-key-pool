@@ -1817,6 +1817,22 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // 本地修补（+sumiline 后缀就是它的记号）：DS Bot 主页面的 CSP 只允许
+    // connect-src 'self' blob:，原版 React 区块在 DS Bot 里直接 fetch
+    // http://127.0.0.1:4111 会被浏览器拦掉（页面显示"连不上号池服务"）。
+    // CSP 允许 frame-src http://127.0.0.1:*，所以宿在 DS Bot 里时改嵌独立面板页。
+    // 判据是 DS Bot 注入的 window.dsBotApp：DSH 原生界面没有它，继续走原版 React 区块。
+    // 注意：自动更新会整包覆盖 client.js，这个修补会丢 —— runUpdateInstall 里有防覆盖保护。
+    const FrameSection = () => h('div', {
+      className: 'klp',
+      style: { padding: '0 0 10px' },
+    }, h('iframe', {
+      title: '号池管理',
+      src: 'http://127.0.0.1:4111/',
+      style: { width: '100%', height: 'min(80vh, 860px)', minHeight: '560px', border: '0', borderRadius: '12px', background: '#111' },
+    }))
+    const Section = window.dsBotApp !== undefined ? FrameSection : PoolSection
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -1826,7 +1842,7 @@ window.__ModuleLoader__.load({
           name: 'settings.models.footer',
           id: 'llm-key-pool',
           order: 20,
-        }, PoolSection))
+        }, Section))
         // ② 兜底位置：单独注册一段设置分区「号池」。
         //    DS Bot 的设置外壳只转发它自己列表里的子槽，把 DSH 的「模型」整段换成了自绘页，
         //    所以 footer 那个座位在 DS Bot 窗口里永远空着。分段注册走的是 settings.section
@@ -1836,7 +1852,7 @@ window.__ModuleLoader__.load({
           id: 'llm-key-pool',
           order: 25,
           label: () => '号池',
-        }, PoolSection))
+        }, Section))
       },
     }
   },

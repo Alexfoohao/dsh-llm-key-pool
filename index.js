@@ -3580,6 +3580,13 @@ export function apply(ctx, rawConfig = {}) {
       if (compareUpdateVersions(target, diskVersion() ?? runningVersion) <= 0) {
         throw new Error(`磁盘上已经是 ${diskVersion()}，不往回装 ${target}`)
       }
+      // 本地修补保护（+sumiline 后缀）：这份安装带不能丢的修补（client.js 的 iframe 壳、
+      // 以及号池对外声明功能），自动更新会整包覆盖成上游原版，把修补静默抹掉。
+      // 所以只要磁盘/运行中的版本带 "+" 后缀，就直接拒绝自动覆盖，改为手动升级。
+      const patched = diskVersion() ?? runningVersion
+      if (typeof patched === 'string' && patched.includes('+')) {
+        throw new Error(`当前装的是本地修补版 ${patched}，自动更新会整包覆盖、把本地修补抹掉；已拒绝安装 ${target}。请手动升级（或先关掉自动检查）`)
+      }
       const downloaded = await downloadVerified(
         // 边车 .sha256 要跟着同一个地址走，所以主/备两个都试。
         [check.tarballUrl, check.tarballUrlFallback],
