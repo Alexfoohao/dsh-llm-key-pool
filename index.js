@@ -1520,14 +1520,52 @@ class KeyPoolAdapter {
       lastFailure = failure
     }
 
+    // 一个成员都没试就被取消：宿主关闭 / 用户按停止 / 上层超时都会走这里。
+    // 这跟额度毫无关系，报成 QUOTA 503 会让上层以为「配额用尽、等一段时间再来」，
+    // 于是在关机流程里反复退避重试，把最后那点时间全烧在无谓的重试上。
+    //
+    // kind 必须是 aborted，不能是 error。DSH 自己的 adapterFailureChunk 对
+    // 「signal 已中止」或「code === 'ABORTED'」一律收成 aborted；本适配器上面那条
+    // 已派出成员后被中止的路径（signal?.aborted 那一支）同样是 aborted。标成 error
+    // 会让这次取消在会话里记成一次真实失败，跟宿主约定不一致。
+    if (attempted === 0 && signal?.aborted) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'aborted',
+          failure: safeFailure({ code: 'ABORTED', message: `请求在派出任何成员之前就被取消（号池 "${pool.displayName}" 没有成员被尝试）` }),
+        },
+      }
+      return
+    }
+
     const dead = pool.members.filter(member => member.enabled !== false && !this.plugin.available(member.provider))
     // 全池都没得派时，这次请求一个上游都没碰到，唯一有价值的信息是「还要等多久」。
     // 不说这个，界面上只剩一句「没有可用成员」，看着像插件坏了而不是额度用尽。
     const earliest = this.plugin.earliestRecovery(pool)
     const recoveryHint = earliest === undefined ? '' : `（最早 ${humanSpan(earliest - Date.now())}后恢复）`
+    // 这里不能说「其余没有匹配 model 的成员」：候选由 orderedMembers 排出，而它
+    // 只按「停用 / 服务商已被删除」过滤，从不按 model 过滤。2026-12-17 的崩溃日志里
+    // 就抓到过这句假话——池里 4 个启用的成员全都认得那个 model，却被报成「不匹配」，
+    // 让人顺着 model 方向白查一轮。真正被跳过的是下面这两类，各自计过数：
+    //   - skippedCooling：冷却中 / 一分钟错误率过高被临时让开；
+    //   - dead：服务商已被删除，适配器不在了。
+    // attempted > 0 时一定带 lastFailure 走上面那条路，所以这里只会是「一个都没派」。
     const finalFailure = lastFailure ?? {
-      message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}，其余没有匹配 model "${options.model}" 的成员${recoveryHint}`,
+      message: `号池 "${pool.displayName}" 里没有可用成员：${skippedCooling} 个在冷却${dead.length === 0 ? '' : `、${dead.length} 个的服务商已被删除（${dead.map(m => m.provider).join('、')}）`}${recoveryHint}`,
+      // code 保持 QUOTA：这里确实是额度用尽，不是限流。DSH 的 code 表里
+      // RATE_LIMIT 挂着 retryChoice，但那只是「允许被配成可重试」，默认并不重试，
+      // 现有消费者也没有按 QUOTA/RATE_LIMIT 分流；改成 RATE_LIMIT 换不来重试，
+      // 反而丢掉「额度用尽」这个准确结论。可重试语义改用下面两个结构化字段表达。
       code: 'QUOTA',
+      // 503 是 HTTP 语义上的「服务暂不可用、可以过会儿再来」，one-api / new-api 在
+      // 没有可用渠道时也回 503；providerRetryAfterMs 则对标 OpenRouter 的
+      // X-RateLimit-Reset 与 LiteLLM 的「最近一次冷却还剩几秒」。上层想退避就照这个
+      // 等，不想退避也至少能从错误里读出到底是几分钟还是几天。
+      // 注意 LlmError 的构造器要求 providerRetryAfterMs 是正的有限数，给 0 会让它
+      // 抛错并盖掉真实原因，所以这里兜一个下限。
+      status: 503,
+      ...(earliest === undefined ? {} : { providerRetryAfterMs: Math.max(1, earliest - Date.now()) }),
     }
     // 最后这条 finish 同样要过出口规范化：lastFailure 来自成员适配器，可能带
     // 第三方字段，直接往上传会让上层写 llm/retry 时整条事件被拒收。
@@ -1964,11 +2002,20 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * 池对外能提供哪些思考档位 = 可用成员的**并集**。
+   * 池对外能提供哪些思考档位 = 可用成员的**并集**，但 `off` 有额外门槛：
+   * 只有所有声明了档位的可用成员都支持 `off` 时才宣告它。
    *
    * 为什么不是交集：池里常混着"支持档位"和"没声明档位"的服务商（比如某些中转线
    * 没声明档位、而另一些声明了四档）。取交集会让整池一个档位都宣告不出来，用户根本选
    * 不到。取并集才让人能选，选完由 streamFor 把请求只派给支持该档位的成员。
+   *
+   * 两处不能照搬并集：
+   *  - DSH 0.3 起会把这里的 defaultEffort 真正填进请求。若默认档只有部分成员支持，
+   *    所有没显式选档的请求都会被它筛到那一两条线上，其余活线永远轮不到。因此默认档
+   *    必须所有声明了档位的可用成员都支持，否则不宣告默认，让各成员走自己的默认。
+   *  - DS Bot 的后台摘要看到池宣告 `off` 就优先选它。若只有豆包声明 `off`，它一冷却，
+   *    整个号池连摘要都跑不了。`off` 只有全员声明时才代表这个池能稳定提供，才宣告。
+   *    （完全没声明 reasoning 的成员原本就能接任何档位、只是不带该字段，不计入门槛。）
    */
   function aggregateReasoning(members) {
     const found = new Set()
@@ -1979,11 +2026,17 @@ export function apply(ctx, rawConfig = {}) {
       for (const id of efforts) found.add(id)
       if (typeof capacity?.reasoning?.defaultEffort === 'string') defaults.push(capacity.reasoning.defaultEffort)
     }
+    // 只有声明了数组的成员才会被某个具体档位筛掉；未声明/容量未知的成员照旧保留。
+    const declared = members
+      .map(member => capacityFor(member)?.reasoning?.efforts)
+      .filter(Array.isArray)
+    const everyoneDeclares = id => declared.every(efforts => efforts.includes(id))
+    if (found.has('off') && !everyoneDeclares('off')) found.delete('off')
     if (found.size === 0) return undefined
     const ordered = EFFORT_ORDER.filter(id => found.has(id))
     const extra = [...found].filter(id => !EFFORT_ORDER.includes(id))
     const efforts = [...ordered, ...extra]
-    const defaultEffort = defaults.find(item => found.has(item))
+    const defaultEffort = defaults.find(item => found.has(item) && everyoneDeclares(item))
     return {
       efforts: efforts.map(id => ({ id, name: id })),
       ...(defaultEffort === undefined ? {} : { defaultEffort }),
@@ -2878,7 +2931,8 @@ export function apply(ctx, rawConfig = {}) {
           deadCount: dead.length,
           nextRecoveryAt: recoveries.length === 0 ? null : new Date(Math.min(...recoveries)).toISOString(),
           nextRecoverySeconds: recoveries.length === 0 ? null : Math.max(0, Math.ceil((Math.min(...recoveries) - now) / 1000)),
-          // 池对外能提供的推理档位（所有可用成员的交集）。undefined = 不支持档位。
+          // 池对外能提供的推理档位（可用成员的并集；off 与默认档需全员支持）。
+          // undefined = 不支持档位。
           reasoning: aggregateReasoning(
             pool.members.filter(member => member.enabled !== false && plugin.available(member.provider)),
           ),

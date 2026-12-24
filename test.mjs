@@ -1366,6 +1366,81 @@ async function mountPlugin(config, inners, extra = {}) {
   eq('成员行报出自己支持的档位', info.members[0].reasoningEfforts.join(','), 'low,medium,high')
 }
 
+// 3u2. 回归 DSH 0.3：宿主会把池宣告的默认档真正填进请求。
+// 复刻 2026-12-21 更新后的真实现场：普通成员 a 只有正档，豆包类成员 b 多一个 off
+// 且默认 off。旧实现把并集里的 off 当成池默认；DSH 0.3 自动把 off 塞给所有默认请求，
+// 于是只要 b 冷却，明明 a 还活着也报「没有可用成员」。
+// 修法：off 与非全员支持的默认档都不对外宣告，默认请求不显式选档，由各成员走自己的默认。
+{
+  const sink = []
+  const record = (name, text, efforts, defaultEffort) => effortInner(async function* (options) {
+    sink.push([name, options.reasoningEffort])
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }, efforts, defaultEffort)
+  const mounted = await mountPlugin(
+    { route: 'pool', model: 'auto', members: [{ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }] },
+    {
+      a: record('a', 'A', ['low', 'medium', 'high', 'xhigh'], undefined),
+      b: record('b', 'B', ['off', 'low', 'medium', 'high'], 'off'),
+    },
+  )
+  const { tools, plugin, registered } = mounted
+  const listed = await tools.find(t => t.name === 'llm_pool_list').execute({})
+  const reasoning = listed.pools[0].reasoning
+  eq('只有部分成员支持 off 时池不宣告 off', reasoning.efforts.some(item => item.id === 'off'), false)
+  eq('正档仍取并集', reasoning.efforts.map(item => item.id).join(','), 'low,medium,high,xhigh')
+  eq('非全员支持的默认档不抬成池默认', reasoning.defaultEffort, undefined)
+
+  // 模拟唯一支持 off 的 b 进入额度冷却，a 仍正常。
+  const poolSnap = plugin.snapshotAll()[0]
+  const bSnap = plugin.snapshot('pool').find(member => member.label === 'b')
+  plugin.cool(poolSnap, bSnap, 'window', { code: 'RATE_LIMIT', message: '5-hour usage quota exceeded' })
+  const adapter = registered.get('pool').adapter
+  // DSH 0.3 的 resolveCallWithInfo 只会在 defaultEffort 存在时补字段；这里照它补。
+  const defaultCall = {
+    provider: 'pool', model: 'auto', messages: [],
+    ...(reasoning.defaultEffort === undefined ? {} : { reasoningEffort: reasoning.defaultEffort }),
+  }
+  const chunks = await collect(adapter.stream(defaultCall))
+  eq('默认请求仍由另一条活线接住', textOf(chunks), 'A')
+  eq('默认请求不把某个正档强加给成员', sink.at(-1)?.[1], undefined)
+
+  // DS Bot 的后台摘要会从池宣告档位中优先挑 off，否则挑第一档。现在应挑正档 low。
+  const offered = reasoning.efforts.map(item => item.id)
+  const picked = offered.includes('off') ? 'off' : offered[0]
+  eq('后台摘要改挑最低的正档', picked, 'low')
+  sink.length = 0
+  const helperChunks = await collect(adapter.stream({ ...defaultCall, reasoningEffort: picked }))
+  eq('摘要请求由活着的成员接住', textOf(helperChunks), 'A')
+  eq('摘要请求确实带上 low', JSON.stringify(sink), '[["a","low"]]')
+  mounted.dispose()
+}
+
+// 3u3. 全员都声明 off 时，off 与默认档仍可正常宣告；停用成员不参与门槛。
+{
+  const declared = (efforts, defaultEffort) => effortInner(okInner('X'), efforts, defaultEffort)
+  const mounted = await mountPlugin(
+    {
+      route: 'pool', model: 'auto',
+      members: [
+        { provider: 'a', model: 'm' },
+        { provider: 'b', model: 'm' },
+        { provider: 'c', model: 'm', enabled: false },
+      ],
+    },
+    {
+      a: declared(['off', 'low', 'high'], 'off'),
+      b: declared(['off', 'low', 'high'], 'off'),
+      c: declared(['high'], 'high'),
+    },
+  )
+  const listed = await mounted.tools.find(t => t.name === 'llm_pool_list').execute({})
+  eq('全部启用成员都支持 off 时保留 off', listed.pools[0].reasoning.efforts.map(item => item.id).join(','), 'off,low,high')
+  eq('全员支持的默认档保留', listed.pools[0].reasoning.defaultEffort, 'off')
+  mounted.dispose()
+}
+
 // 3v. 混着"没声明档位"的服务商时，池仍然宣告能用的那些（并集），不是干脆不宣告
 {
   const withReasoning = {
@@ -2642,6 +2717,24 @@ function assertLegalFailure(failure) {
   // 少了这句，界面只剩「没有可用成员」，看着像插件坏了，也没法判断该不该重试。
   check('出口/全冷却时说出还要等多久',
     /最早 .+后恢复/.test(last.reason.failure.message), last.reason.failure.message)
+  // 光有给人看的那句话不够：上层要判断该不该退避，得读结构化字段。
+  // 503 是「服务暂不可用、可以过会儿再来」的 HTTP 语义（one-api/new-api 全灭时也回 503），
+  // providerRetryAfterMs 对标 OpenRouter 的 X-RateLimit-Reset。
+  eq('出口/全冷却时报 503 而不是 200/500', last.reason.failure.status, 503)
+  check('出口/全冷却时给出可退避的毫秒数',
+    typeof last.reason.failure.providerRetryAfterMs === 'number'
+    && Number.isFinite(last.reason.failure.providerRetryAfterMs)
+    && last.reason.failure.providerRetryAfterMs > 0,
+    JSON.stringify(last.reason.failure))
+  // 这个值必须真的落在「可信的冷却终点」范围内，而不是一个随便填的正数。
+  // 上限对齐 MAX_TRUSTED_RESET_MS（90 天）；下限不写死具体分钟数，
+  // 免得以后有人调整测试里的冷却时长就误报。
+  {
+    const promised = last.reason.failure.providerRetryAfterMs
+    check('出口/退避毫秒数落在可信范围（0 到 90 天）',
+      promised > 0 && promised <= 90 * 24 * 3600_000,
+      `providerRetryAfterMs=${promised}`)
+  }
   dispose()
 }
 
@@ -2965,6 +3058,53 @@ function assertLegalFailure(failure) {
 }
 
 rmSync(tmp, { recursive: true, force: true })
+
+// 17c. 请求还没派给任何成员就被取消，不能报成「额度用尽」
+// 宿主关闭 / 用户按停止 / 上层超时都会 abort。把它报成 QUOTA + 503，上层会按
+// 「配额用尽，过一会儿再来」退避重试，等于在关机流程里反复烧时间。必须是 ABORTED。
+{
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: okInner('不该被调用') },
+  )
+  const controller = new AbortController()
+  controller.abort()
+  const chunks = await collect(registered.get('pool').adapter.stream({
+    provider: 'pool', model: 'm', messages: [], signal: controller.signal,
+  }))
+  const last = chunks.at(-1)
+  eq('取消/提前 abort 也以 finish 收尾', last.type, 'finish')
+  // kind 必须是 aborted。DSH 的 adapterFailureChunk 对 signal 已中止 / code 为
+  // ABORTED 一律收成 aborted，本适配器上面那条「已派出成员后被中止」也用 aborted。
+  // 标成 error 会让这次取消在会话里记成一次真实失败，跟宿主约定不一致。
+  eq('取消/收尾 kind 是 aborted 而不是 error', last.reason.kind, 'aborted')
+  eq('取消/报 ABORTED 而不是 QUOTA', last.reason.failure.code, 'ABORTED')
+  check('取消/不带 503 退避语义', last.reason.failure.status === undefined,
+    `status=${JSON.stringify(last.reason.failure.status)}`)
+  check('取消/没有 providerRetryAfterMs', last.reason.failure.providerRetryAfterMs === undefined,
+    JSON.stringify(last.reason.failure))
+  check('取消/文案说清是被取消', /取消/.test(last.reason.failure.message), last.reason.failure.message)
+  dispose()
+}
+
+// 17d. 一个都没派出去时，不能说「其余没有匹配 model 的成员」
+// 候选由 orderedMembers 排出，只按「停用 / 服务商已被删除」过滤，从不按 model 过滤。
+// 那句话在 2026-12-17 的崩溃日志里是真的出现过（池里 4 个启用成员全都认得那个 model），
+// 害人顺着错误方向查。这里把「全在冷却」的收尾文案钉死在这个判据上。
+{
+  const { registered, dispose } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
+    { a: failInner('QUOTA', '余额不足') },
+  )
+  const adapter = registered.get('pool').adapter
+  await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const second = await collect(adapter.stream({ provider: 'pool', model: 'm', messages: [] }))
+  const message = second.at(-1).reason.failure.message
+  check('文案/全冷却时不再谎称「没有匹配 model 的成员」',
+    !message.includes('没有匹配 model'), message)
+  check('文案/全冷却时说清有几个在冷却', /\d+ 个在冷却/.test(message), message)
+  dispose()
+}
 
 console.log(`\nPASS ${pass}  FAIL ${fail}`)
 if (fail > 0) {
