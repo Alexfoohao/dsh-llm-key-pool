@@ -1,10 +1,12 @@
-# KeyPool 现状（2026-12-24 晚）
+# KeyPool 现状（2026-12-25 上午）
 
 ## 结论一句话
 
 最新是 **0.7.0+sumiline.2**（本地修补版），在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool`（本目录，带完整 git 历史）。
 四套自测全绿：`test.mjs` 597 / `test-client.mjs` 300 / `test-040.mjs` 30 / `test-updater.mjs` 90，0 失败。
-DS Bot 里现在跑的还是旧版（0.6.8+sumiline.1 起，**未安装新版**；安装要用户授权 + 重启）。
+**2026-12-25 上午已通过 `plugin_manager` 把 0.7.0+sumiline.2 装进 DS Bot profile**（来源见下方「安装记录」）；
+DS Bot 因插件内容变了要求「重新授权」，条目当前 `enabled: false` / `dsBotStatus: consent-required`——
+等用户在「设置 → 插件」里批准后才会重新启用。用户已明确：**要装、先不发布（不打 tag、不 push）、彻底按 1M 走**。
 
 ## 版本地图
 
@@ -14,7 +16,18 @@ DS Bot 里现在跑的还是旧版（0.6.8+sumiline.1 起，**未安装新版**�
 | `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` | 0.6.11（工作区） | 原开发位，保留未动 |
 | `H:\Apps\Deepseek\Work\dsh-llm-key-pool-0.3.0` | 0.3.0 | 11-30 的中间存档 |
 | `H:\Apps\Deepseek\plugins\llm-key-pool` | 0.2.0 | 用户指出的最旧安装位（11-29），无 git |
-| DS Bot profile 安装位 | 0.6.8+sumiline.1 起 | 未安装新版 |
+| DS Bot profile 安装位 | **0.7.0+sumiline.2**（2026-12-25 上午已装） | `plugin_manager` 结果：`installed: true`、`enabled: false`、`dsBotStatus: consent-required`（改动后需重新授权） |
+
+### 安装记录（2026-12-25 上午）
+
+- 打包：在项目目录执行 `npm pack --pack-destination H:\AAAAAAAAAAAAAAAAA\DSBOT\plugins\_incoming\dsh-llm-key-pool-0.7.0-sumiline.2`，
+  产出 `dsh-llm-key-pool-0.7.0-sumiline.2.tgz`（183,113 字节，SHA-256 `CCB96CFC1017F678D82B252BB2E69B27A7544601A5C99EFBC54F4F66F74256BD`），
+  内含 12 个文件（index.js / client.js / panel.html / updater.js / cordis.patch.yml / locale ×2 / README / INSTALL / LICENSE / icon / package.json）。
+- 安装：`plugin_manager install_bundle`，target=`file:H:\AAAAAAAAAAAAAAAAA\DSBOT\plugins\_incoming\dsh-llm-key-pool-0.7.0-sumiline.2\dsh-llm-key-pool-0.7.0-sumiline.2.tgz`；
+  返回 `changed: true, application: applied, stage: install`，nextStep 说明需在 Settings → Plugins 里重新授权。
+- 之后 `set_bundle enabled: true` 被 DS Bot 挡回：`changed since last approval`，提示先在 Settings → Plugins 批准。
+- 当前这条插件是停用状态，号池路由（`pool` / `DeepseekOGM`）与 4111 管理页暂不可用，直到用户重新授权。
+- 未打 tag、未 push（用户说「先不发布」）。`_incoming` 目录保留着打包产物（作安装来源）。
 
 ## 0.7.0+sumiline.2 改了什么（本轮）
 
@@ -54,9 +67,17 @@ DS Bot 里现在跑的还是旧版（0.6.8+sumiline.1 起，**未安装新版**�
 2. `index.js`：删 UTF-8 BOM 等；`+sumiline` 版本带自动更新拒绝保护（会整包覆盖、抹掉修补）。
 3. `package.json`：版本号 `…+sumiline.N`。
 
-## 待用户决定
+## 用户决定（2026-12-25 上午）
 
-- 是否把 `0.7.0+sumiline.2` 装进 DS Bot（`plugin_manager` 安装需授权；装完要重启宿主，时机由用户定）。
-- 是否动 profile 里 live 的 `cordis.patch.yml` 的 `contextWindowCap: 200000`（不改也行：声明优先已生效）。
-- 是否打 tag / push 到 GitHub / 发版（远端 `github.com/Alexfoohao/dsh-llm-key-pool`）。
+1. **要装进来** → 已 `plugin_manager install_bundle` 装好 0.7.0+sumiline.2；当前卡在「重新授权」：
+   用户需在 DS Bot「设置 → 插件」里找到 Key pools / 号池（dsh-llm-key-pool）点批准/启用（改动后必须重新授权）。
+2. **先不发布** → 不打 tag、不 push、不发版；只做了本地 commit（`39aa1bf` 代码、`695a4b5`/`32ef700` 文档）。
+3. **彻底按 1M 走** → 等插件重新启用后，用插件自己的接口 `POST /api/pool/declare`
+   把 `pool` 池写成 `declaredContextWindow: 1000000`、`declaredInputs: ['text','image']`（对外 1M · 图文）；
+   声明优先于 `contextWindowCap: 200000`，所以不用改 live `cordis.patch.yml` 也能对外 1M。
+   之后核对 `/api/modelinfo` 的 `context.contextWindow == 1000000`。
+
+## 仍未决
+
 - 4111 端口冲突（新版 DS Bot 与旧版 DeepSeek Harness 同开）怎么处理。
+- 打 tag / push（用户说了先不发布，等以后再提）。
