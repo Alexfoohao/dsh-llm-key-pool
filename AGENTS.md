@@ -36,8 +36,8 @@ node test-updater.mjs
 
 ## 已知坑
 
-- DS Bot 设置页主页面 CSP 不允许 `fetch http://127.0.0.1:4111`，上游 0.6.x 的 `client.js`
-  直接 fetch 会被拦；本地修补版（`0.7.0+sumiline.2`）用 iframe 内嵌面板绕过。**升级上游版本时这条修补会丢，
-  必须一起带上。**
+- DS Bot 设置页主页面 CSP 只放行同源请求，直接 `fetch http://127.0.0.1:4111` 会被拦。0.7.0 起
+  `client.js` 在 DS Bot 里用 iframe 内嵌本地面板绕过（判据 `window.dsBotApp`），DSH 原生界面仍走 React 区块。
+  **以后升级上游版本时这条修补必须一起带上**（本地修补版用 `+sumiline.N` 后缀标记，更新器会拒绝自动覆盖）。
 - 管理页端口 4111 写死在默认配置里，多个实例（新版 DS Bot / 旧版 DeepSeek Harness）同时开会抢端口。
 - 上游 `client.js` / `index.js` 历史上带 UTF-8 BOM，`package.json` 也曾经带 BOM 导致严格 JSON 解析失败；发布前检查 BOM。

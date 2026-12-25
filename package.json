@@ -1,7 +1,11 @@
 {
   "name": "dsh-llm-key-pool",
-  "version": "0.7.0+sumiline.2",
+  "version": "0.7.0",
   "description": "Key pools for DeepSeek Harness: aggregate several configured model routes behind one route with automatic failover, per-pool cooldown, an in-app settings panel, and built-in self-update.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Alexfoohao/dsh-llm-key-pool.git"
+  },
   "type": "module",
   "main": "index.js",
   "exports": {

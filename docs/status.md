@@ -1,42 +1,26 @@
-# KeyPool 现状（2026-12-25 上午）
+# KeyPool 现状（2026-12-25 下午 · 0.7.0 发版准备）
 
 ## 结论一句话
 
-最新是 **0.7.0+sumiline.2**（本地修补版），在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool`（本目录，带完整 git 历史）。
+**对外版 0.7.0** 已就绪：代码与之前本地版 `0.7.0+sumiline.2` 完全相同，只去掉 build 元数据（`+sumiline.2`），
+在 `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` 本地提交并打了 tag `v0.7.0`；**还没有 push**，等通用「发版」岗执行上传发布。
 四套自测全绿：`test.mjs` 597 / `test-client.mjs` 300 / `test-040.mjs` 30 / `test-updater.mjs` 90，0 失败。
-**2026-12-25 上午已通过 `plugin_manager` 把 0.7.0+sumiline.2 装进 DS Bot profile**，用户已在「设置 → 插件」重新批准；
-插件已启用，`pool` 池已用插件接口声明 **`declaredContextWindow: 1000000` + `declaredInputs: ['text','image']`**，
-`/api/modelinfo` 实测对外 `contextWindow = 1000000`、`inputModalities = text,image`、`compaction.contextWindow = 1000000`，
-并已落盘到 `DSWork\llm-key-pool.json`。用户已明确：**要装、先不发布（不打 tag、不 push）、彻底按 1M 走**。
+交接单：`H:\AAAAAAAAAAAAAAAAA\.build\keypool\发版交接-0.7.0.md`；发版说明：`docs/release-0.7.0.md`。
+
+用户 2026-12-25 15:06 把「先不发布」改为**发版**，经大肥鱼转达本单（Work #W59）。
 
 ## 版本地图
 
 | 位置 | 版本 | 说明 |
 |---|---|---|
-| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.7.0+sumiline.2** | 本次落版的项目目录；本轮改动已本地提交 `39aa1bf`（不 push、未打 tag） |
+| `H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool` | **0.7.0**（本地 tag `v0.7.0`，未 push） | 本次对外版；源码与文档 |
+| DS Bot profile 已安装位 | `0.7.0+sumiline.2`（2026-12-25 上午已装并启用） | 与 0.7.0 同一份代码（仅版本号带 build 元数据）；用户批准后运行正常，**无需重装**，更新器视两者为同版本 |
 | `H:\Apps\Deepseek\Work\dsh-plugins\llm-key-pool` | 0.6.11（工作区） | 原开发位，保留未动 |
 | `H:\Apps\Deepseek\Work\dsh-llm-key-pool-0.3.0` | 0.3.0 | 11-30 的中间存档 |
 | `H:\Apps\Deepseek\plugins\llm-key-pool` | 0.2.0 | 用户指出的最旧安装位（11-29），无 git |
-| DS Bot profile 安装位 | **0.7.0+sumiline.2**（2026-12-25 上午已装并已启用） | 用户批准后恢复运行；`pool` 池声明 1M · 图文已生效 |
+| 下载站 / GitHub 索引 | 0.6.8 | 尚未更新；由发版岗用 release.mjs 发布 0.7.0 |
 
-### 安装记录（2026-12-25 上午）
-
-- 打包：在项目目录执行 `npm pack --pack-destination H:\AAAAAAAAAAAAAAAAA\DSBOT\plugins\_incoming\dsh-llm-key-pool-0.7.0-sumiline.2`，
-  产出 `dsh-llm-key-pool-0.7.0-sumiline.2.tgz`（183,113 字节，SHA-256 `CCB96CFC1017F678D82B252BB2E69B27A7544601A5C99EFBC54F4F66F74256BD`），
-  内含 12 个文件（index.js / client.js / panel.html / updater.js / cordis.patch.yml / locale ×2 / README / INSTALL / LICENSE / icon / package.json）。
-- 安装：`plugin_manager install_bundle`，target=`file:H:\AAAAAAAAAAAAAAAAA\DSBOT\plugins\_incoming\dsh-llm-key-pool-0.7.0-sumiline.2\dsh-llm-key-pool-0.7.0-sumiline.2.tgz`；
-  返回 `changed: true, application: applied, stage: install`，nextStep 说明需在 Settings → Plugins 里重新授权。
-- 安装后 `set_bundle enabled: true` 被 DS Bot 挡回（`changed since last approval`，提示先在 Settings → Plugins 批准）；
-  用户随后在「设置 → 插件」里批准，插件恢复启用，4111 面板与 `DeepseekOGM` 路由回来，面板已是新版（含「应用声明」）。
-- 启用后调用 `POST /api/pool/declare`：`{"route":"pool","contextWindow":1000000,"inputs":["text","image"]}`
-  → 200 `{ok:true, publicInfo:{source:'declared', requested:1000000, contextWindow:1000000, inputModalities:['text','image']}}`。
-- 验证：`/api/modelinfo` → `resolved.context.contextWindow=1000000`、`resolved.inputModalities=text,image`、
-  `compaction.contextWindow=1000000`；`/api/state` 的 `pools[0].publicInfo.source='declared'`；
-  `llm_pool_list` 返回 `declaredContextWindow:1000000`、`declaredInputs:['text','image']`；
-  `DSWork\llm-key-pool.json` 已写入 `declaredContextWindow: 1000000`（LastWriteTime 09:57:08）。
-- 未打 tag、未 push（用户说「先不发布」）。`_incoming` 目录保留着打包产物（作安装来源）。
-
-## 0.7.0+sumiline.2 改了什么（本轮）
+## 0.7.0 改了什么（相对 0.6.8；含 0.6.9–0.6.11）
 
 - **新增「对外声明（上下文窗口 / 图文）」**：
   - 池卡片头小标：「对外 1M · 图文」（推导来的也显示；被夹住时显示实际值）。
@@ -48,18 +32,42 @@
   - 接口：`POST /api/pool/declare`；工具：`llm_pool_edit` 的 `declaredContextWindow` / `declaredInputs`；
     `llm_pool_list` 返回 `declared*` 与 `publicInfo`（`source`、`clamped`、`requested`、实际 `contextWindow` / `inputModalities`）。
   - 两个界面都做了：设置页 `client.js`（`DeclarationEditor` / `publicChip` / `fmtWindow` / `parseWindowText`）与独立管理页 `panel.html`。
-- **顺手修掉的不一致**：`llm_pool_edit` 重复的 `reasoningLabel`；`rotation` 默认值说明统一为「默认按优先级（false）」；
-  `llm_pool_create` 复制时带上 `rotation` 与声明；顶层单池配置补回 `shell`。
+- **默认调度统一为按优先级**：没写 `rotation` 的池永远先试第 1 位；状态里已存 `rotation: true` 的池继续轮流分流，
+  存 `false` 的继续优先级。旧版不同入口读 `rotation` 默认值时结果不一致，这次统一为 `=== true`。
+- **DS Bot 设置页内嵌面板**：DS Bot 里（`window.dsBotApp` 存在时）号池设置区块改为 iframe 内嵌 `http://127.0.0.1:4111/`，
+  绕过主页面 CSP 不放行 `fetch 127.0.0.1:4111` 的问题；DSH 原生界面继续用 React 区块。
+- **防自动覆盖保护**：磁盘/运行中版本号带 `+` 的本地修补版拒绝自动更新覆盖（公开版 0.7.0 不带 `+`，自动更新照常）。
+- **0.6.9 / 0.6.10 / 0.6.11 的修复**（此前只在本地，随 0.7.0 一起公开发布）：
+  - 0.6.9：全池耗尽补 `status: 503`、`providerRetryAfterMs`（`code` 仍 `QUOTA`）。
+  - 0.6.10：一个成员都没试就 abort → `ABORTED` + `kind: 'aborted'`；删掉不实的「其余没有匹配 model 的成员」。
+  - 0.6.11：修 DSH 0.3 下「还有活线却报没有可用成员」（`off` 与默认档需全员支持才宣告）。
+- **顺手修掉的不一致**：`llm_pool_edit` 重复的 `reasoningLabel`；`llm_pool_create` 复制时带上 `rotation` 与声明；
+  顶层单池配置补回 `shell`。
 - **测试**：`test.mjs` 597（+85）、`test-client.mjs` 300（+38），其余 30 / 90 未变。
+- **发版准备**：`package.json` 版本改 `0.7.0` 并补 `repository`（发版脚本生成链接用）；README / AGENTS 同步。
 
-## 线上之前「对外不是 1M」的原因（重要）
+## 线上之前「对外不是 1M」的原因（已解决）
 
-- 真实状态里成员报的是 1,000,000，但线上 profile 的 `cordis.patch.yml` 第 30 行写着 `contextWindowCap: 200000`。
+- 真实状态里成员报的是 1,048,000，但线上 profile 的 `cordis.patch.yml` 写着 `contextWindowCap: 200000`。
   这个封顶把对外窗口压到 200K；dsh 的自动压缩按「窗口 × 比例」算，所以约 16 万 token 就压缩。
-- 本版处理：**声明优先于 cap**。用户只要在号池卡片「对外声明」里填 1M 点「应用声明」，对外就报 1M
-  （前提：成员真实窗口 ≥ 1M）。也可以顺手把 profile 里的 `contextWindowCap` 注释掉，或改大；
-  那属于 live profile 配置，按技能约定不手改，需要用户授权/由用户在界面改。
-- 仓库自带的 `cordis.patch.yml` 里 cap 保留 200000（给没声明的人一个保守默认），并加了注释说明「声明优先」。
+- 0.7.0 的处理：**声明优先于 cap**。2026-12-25 上午已在运行中的 DS Bot 上用 `POST /api/pool/declare`
+  把 `pool` 池声明为 `declaredContextWindow: 1000000`、`declaredInputs: ['text','image']`：
+  - `/api/modelinfo`：`resolved.context.contextWindow = 1000000`、`resolved.inputModalities = text,image`、
+    `compaction.contextWindow = 1000000`
+  - `/api/state`：`pools[0].publicInfo = {source:'declared', requested:1000000, contextWindow:1000000, inputModalities:['text','image']}`
+  - `llm_pool_list`：`declaredContextWindow: 1000000`、`declaredInputs: ['text','image']`
+  - `DSWork\llm-key-pool.json` 已落盘（09:57:08）
+- 未改 live `cordis.patch.yml`（声明优先，无需改）；仓库自带 `cordis.patch.yml` 的注释已说明「声明优先于 cap」。
+- 发版后普通新用户默认仍是 `cap=200000`（没声明时保守），要在池卡片「对外声明」里填 1M 才会报 1M。
+
+## 安装与授权记录（2026-12-25 上午）
+
+- 打包（本地修补版）：`npm pack --pack-destination H:\AAAAAAAAAAAAAAAAA\DSBOT\plugins\_incoming\dsh-llm-key-pool-0.7.0-sumiline.2`，
+  产出 `dsh-llm-key-pool-0.7.0-sumiline.2.tgz`（183,113 字节，SHA-256 `CCB96CFC1017F678D82B252BB2E69B27A7544601A5C99EFBC54F4F66F74256BD`）。
+- `plugin_manager install_bundle` 安装；`set_bundle enabled:true` 被 DS Bot 以「插件内容变了需重新批准」挡回。
+- 用户在「设置 → 插件」批准后恢复启用：4111 面板、`DeepseekOGM` 路由都回来，面板为含「应用声明」的新版；
+  随后完成上面的 1M · 图文声明。
+- 该本地修补包与对外 0.7.0 代码一致，只有 `package.json.version` 差 build 元数据（以及 0.7.0 多一个 `repository` 字段）。
 
 ## 历史（0.6.9 ~ 0.6.11）
 
@@ -67,23 +75,8 @@
 - **0.6.10**：一成员未试就 abort → `ABORTED` + `kind: 'aborted'`；删掉不实的「其余没有匹配 model 的成员」。
 - **0.6.11**：修 DSH 0.3 下「还有活线却报没有可用成员」（`off` 与默认档需全员支持才宣告）。
 
-## 本机安装版（0.6.8+sumiline.1 起）的本地修补
+## 未决 / 后续
 
-1. `client.js`：`FrameSection` 把设置页号池区块改成 `<iframe src="http://127.0.0.1:4111/">`（主页面 CSP 不放行
-   `connect-src` 到 4111，只放行 `frame-src http://127.0.0.1:*`）。上游 0.6.11 没有这个修补。
-2. `index.js`：删 UTF-8 BOM 等；`+sumiline` 版本带自动更新拒绝保护（会整包覆盖、抹掉修补）。
-3. `package.json`：版本号 `…+sumiline.N`。
-
-## 用户决定（2026-12-25 上午）——三项均已落实
-
-1. **要装进来** → `plugin_manager install_bundle` 装好 0.7.0+sumiline.2；用户在「设置 → 插件」重新批准后已启用，
-   4111 面板与 `DeepseekOGM` 路由恢复（面板已是含「应用声明」的新版）。
-2. **先不发布** → 不打 tag、不 push、不发版；只做本地 commit（`39aa1bf` 代码、`695a4b5`/`acfbb01` 文档及本轮更新）。
-3. **彻底按 1M 走** → 已用 `POST /api/pool/declare` 把 `pool` 池声明为 `declaredContextWindow: 1000000`、
-   `declaredInputs: ['text','image']`；`/api/modelinfo` 实测对外 1M、图文、压缩阈值也按 1M 算。
-   声明优先于 `contextWindowCap: 200000`，**未改 live `cordis.patch.yml`**（也不需要改）。
-
-## 仍未决
-
+- 发版岗执行：push main + `v0.7.0` tag、GitHub Release、site-content.mjs 写入 0.7.0 changelog、`release.mjs --publish`。
 - 4111 端口冲突（新版 DS Bot 与旧版 DeepSeek Harness 同开）怎么处理。
-- 打 tag / push（用户说了先不发布，等以后再提）。
+- 发版后可选：把站点 features 文案「加权轮转」的措辞改成「优先级（默认）/ 轮流分流」并补「对外声明」特性，由发版岗/大肥鱼决定。
