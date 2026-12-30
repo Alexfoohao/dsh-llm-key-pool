@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "plugins": [
+    {
+      "id": "dsh:dsh-llm-key-pool",
+      "name": "Key Pool",
+      "description": "Key pools for DeepSeek Harness and DS Bot: combine several already-configured model routes behind one route with automatic failover. When a member hits a quota window, weekly quota, rate limit or stops working, the request moves to the next member and the turn keeps going. Supports multiple independent pools, per-pool cooldown, priority scheduling (default) or weighted rotation, session stickiness, usage stats, an in-app panel and a pool-level declaration of advertised context window and image support. No API keys are stored here; members keep their own provider credentials.",
+      "author": "Alexfoohao",
+      "version": "0.7.0",
+      "category": "tools",
+      "kind": "dsh",
+      "tags": [
+        "key-pool",
+        "failover",
+        "model",
+        "llm",
+        "api-key",
+        "dsh-plugin",
+        "ds-bot"
+      ],
+      "homepage": "https://mymota.pro/dsh/llm-key-pool.html",
+      "repository": "https://github.com/Alexfoohao/dsh-llm-key-pool",
+      "install": {
+        "packageName": "dsh-llm-key-pool",
+        "spec": "github:Alexfoohao/dsh-llm-key-pool#8f5485e652ec3962322b5ddaf5adf7bc5940f89e"
+      },
+      "locales": {
+        "zh": {
+          "name": "号池（多池 / 自动切换）",
+          "description": "把几条已经配置好的模型线路挂成一个号池，对外只暴露一个模型名：某条线撞上额度、限流、鉴权失败或连不上，本次请求自动换到下一条。支持多个独立号池、按优先级调度（默认）或轮流分流、会话粘性、用量统计；在「设置 → 模型」页底部或独立面板 http://127.0.0.1:4111/ 管理；还能给号池声明对外的上下文窗口和图片支持。成员各自保留自己的服务商密钥，这里不保存任何密钥。"
+        }
+      }
+    }
+  ]
+}
