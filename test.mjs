@@ -1,7 +1,8 @@
 // 离线自测：不启动 DSH，用假的成员适配器验证号池的核心行为。
 // 跑法：$env:ELECTRON_RUN_AS_NODE=1; & "H:\Apps\Deepseek\DeepSeek Harness.exe" test.mjs
 
-import { classifyFailure, daysUntil, formatLocalDate, humanSpan, memberExpiry, memberExpiryFrom, memberPeriod, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
+import { ROUTE_PREFIX, classifyFailure, daysUntil, formatLocalDate, humanSpan, memberExpiry, memberExpiryFrom, memberPeriod, resolveConfig, resolvePool, resetAtFromMessage, safeFailure, scrubSecrets } from './index.js'
+import { createServer } from 'node:http'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -138,7 +139,9 @@ eq('config/keyGroup 显式', cfg.pools[0].members[1].keyGroup, 'shared')
 eq('config/冷却共享默认关', cfg.pools[0].shareCooldown, false)
 eq('config/cooldown weekly 默认 7 天', cfg.cooldown.weekly, 7 * 24 * 3600 * 1000)
 eq('config/cooldown window 默认 5 小时', cfg.cooldown.window, 5 * 3600 * 1000)
-eq('config/管理页端口默认 4111', cfg.panelPort, 4111)
+eq('config/不再有独立面板端口', cfg.panelPort, undefined)
+eq('config/不再有独立面板开关', cfg.panelEnabled, undefined)
+eq('config/同源路由前缀', ROUTE_PREFIX, '/llm-key-pool')
 
 const multi = resolveConfig({
   route: 'pool',
@@ -414,9 +417,13 @@ async function mountPlugin(config, inners, extra = {}) {
     },
     on(event, fn) { handlers[event] = fn; return () => { delete handlers[event] } },
     effect(fn) {
-      const iterator = fn()
-      const step = iterator.next()
-      if (typeof step.value === 'function') disposers.push(step.value)
+      const out = fn()
+      if (out !== null && typeof out === 'object' && typeof out.next === 'function') {
+        const step = out.next()
+        if (typeof step.value === 'function') disposers.push(step.value)
+      } else if (typeof out === 'function') {
+        disposers.push(out)
+      }
       return () => {}
     },
     get(name) { return name === 'tools' ? { register: def => tools.push(def) } : undefined },
@@ -425,11 +432,46 @@ async function mountPlugin(config, inners, extra = {}) {
     adapters,
   }
 
+  // 假宿主 Web 服务 + connection：和真实宿主一样，插件注册前缀路由，宿主先过登录/同源校验。
+  const webRoutes = []
+  let httpServer = null
+  if (extra.web === true) {
+    ctx.webServer = {
+      register(route) {
+        webRoutes.push(route)
+        return () => { const at = webRoutes.indexOf(route); if (at >= 0) webRoutes.splice(at, 1) }
+      },
+    }
+    ctx.connection = {
+      requestRejection(req) {
+        if (req.headers['x-test-unauth'] === '1') return 401
+        const origin = req.headers.origin
+        if (origin !== undefined) {
+          let same = false
+          try { same = new URL(origin).host === req.headers.host } catch { same = false }
+          if (!same) return 403
+        }
+        return undefined
+      },
+    }
+  }
+
   const mod = await import('./index.js')
-  const plugin = mod.apply(ctx, { panelEnabled: false, ...config, statePath })
+  const plugin = mod.apply(ctx, { ...config, statePath })
+  if (extra.web === true) {
+    httpServer = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://x').pathname
+      const route = webRoutes.find(item => pathname === item.path || pathname.startsWith(item.path + '/'))
+      if (route === undefined) { res.writeHead(404); res.end(); return }
+      route.handler(req, res)
+    })
+    await new Promise(resolve => httpServer.listen(0, '127.0.0.1', resolve))
+  }
+  const base = httpServer === null ? '' : `http://127.0.0.1:${httpServer.address().port}`
   return {
     ctx, logs, tools, statePath, registered, handlers, adapters, models, plugin,
-    dispose: () => { for (const fn of disposers) fn() },
+    base, webRoutes,
+    dispose: () => { for (const fn of disposers) fn(); if (httpServer !== null) httpServer.close() },
   }
 }
 
@@ -882,7 +924,7 @@ async function mountPlugin(config, inners, extra = {}) {
     get() { return undefined },
     inject(_d, cb) { cb(this) },
   }
-  mod.apply(ctx, { panelEnabled: false, route: 'pool', members: [{ provider: 'a', model: 'm' }], statePath: join(tmp, 'lazy.json') })
+  mod.apply(ctx, { route: 'pool', members: [{ provider: 'a', model: 'm' }], statePath: join(tmp, 'lazy.json') })
   eq('没有成员时不注册', registered.size, 0)
   check('订了 llm/adapters-updated', typeof handlers['llm/adapters-updated'] === 'function')
   // 成员适配器后到：事件一来就该挂上
@@ -906,30 +948,36 @@ async function mountPlugin(config, inners, extra = {}) {
   check('删最后一个池被拒', blocked)
 }
 
-// 3o. 管理页：页面能出来，接口能建池、能加成员
+// 3o. 管理页：接口挂在宿主 Web 服务的同源路由下（不再另开端口）
 {
-  const port = 4177
-  const { dispose } = await mountPlugin(
-    { route: 'pool', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+  const { dispose, base, webRoutes } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
     { a: okInner('A') },
-    { models: { a: ['m'] } },
+    { models: { a: ['m'] }, web: true },
   )
-  // 给 http 一点启动时间
-  await new Promise(resolve => setTimeout(resolve, 300))
-  const base = `http://127.0.0.1:${port}`
+  const api = path => `${base}${ROUTE_PREFIX}${path}`
 
-  const page = await fetch(`${base}/`)
+  // 路由注册在宿主 webServer 上：前缀 /llm-key-pool，随插件一起撤销
+  eq('路由/只注册一条前缀路由', webRoutes.length, 1)
+  eq('路由/前缀是 /llm-key-pool', webRoutes[0]?.path, ROUTE_PREFIX)
+  eq('路由/是 prefix 类型', webRoutes[0]?.kind, 'prefix')
+  check('路由/不自己声明 auth（交给宿主 connection 校验）', webRoutes[0]?.auth === undefined)
+
+  const page = await fetch(`${base}${ROUTE_PREFIX}/`)
   const html = await page.text()
   eq('页面 200', page.status, 200)
   check('页面里有「新建号池」', html.includes('新建号池'))
   check('页面里有「复制」', html.includes('复制'))
+  check('页面走同源接口前缀', html.includes(`const API_BASE = '${ROUTE_PREFIX}'`))
 
-  const stateRes = await fetch(`${base}/api/state`)
+  const stateRes = await fetch(api('/api/state'))
   const stateJson = await stateRes.json()
   eq('状态接口 ok', stateJson.ok, true)
   eq('状态里一个池', stateJson.pools.length, 1)
+  check('状态里不再报独立端口', stateJson.panelPort === undefined)
+  check('状态里不再带宿主主题（界面直接用宿主 token）', stateJson.theme === undefined)
 
-  const created = await fetch(`${base}/api/pool/create`, {
+  const created = await fetch(api('/api/pool/create'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: '第二个', from: 'pool' }),
@@ -938,67 +986,45 @@ async function mountPlugin(config, inners, extra = {}) {
   eq('建池成功', createdJson.ok, true)
   eq('副本成员数', createdJson.result.members, 1)
 
-  const candidates = await (await fetch(`${base}/api/candidates`)).json()
+  const candidates = await (await fetch(api('/api/candidates'))).json()
   eq('候选服务商接口 ok', candidates.ok, true)
   check('候选里不含号池自己', candidates.providers.every(p => p.route !== 'pool' && p.route !== createdJson.result.route))
 
-  const bad = await fetch(`${base}/api/pool/rename`, {
+  const bad = await fetch(api('/api/pool/rename'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ route: 'nope', name: 'x' }),
   })
   eq('改不存在的池返回 400', bad.status, 400)
 
-  // 跨站来源必须被拒：别的网页不许借本机服务读号池或改号池
-  const evil = await fetch(`${base}/api/state`, { headers: { origin: 'https://evil.example' } })
+  // 鉴权与同源围栏交给宿主 connection：被拒的请求原样回状态码，且不发任何 CORS 头
+  const evil = await fetch(api('/api/state'), { headers: { origin: 'https://evil.example' } })
   eq('外站来源读状态被拒 403', evil.status, 403)
   eq('外站来源拿不到放行头', evil.headers.get('access-control-allow-origin'), null)
-  const evilPost = await fetch(`${base}/api/pool/rename`, {
+  const evilPost = await fetch(api('/api/pool/rename'), {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
     body: JSON.stringify({ route: 'pool', name: '被改了' }),
   })
   eq('外站来源改号池被拒 403', evilPost.status, 403)
-  const loopback = await fetch(`${base}/api/state`, { headers: { origin: `http://127.0.0.1:${port}` } })
-  eq('本机页面照常 200', loopback.status, 200)
-  eq('本机页面拿到回显的来源', loopback.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`)
-  const preflight = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: `http://127.0.0.1:${port}` } })
-  eq('预检 204', preflight.status, 204)
-  eq('预检不回显外站来源', preflight.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`)
-  const preflightEvil = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: 'https://evil.example' } })
-  eq('外站预检不发放行头', preflightEvil.headers.get('access-control-allow-origin'), null)
+  const anon = await fetch(api('/api/state'), { headers: { 'x-test-unauth': '1' } })
+  eq('没登录的请求被拒 401', anon.status, 401)
+  const loopback = await fetch(api('/api/state'), { headers: { origin: base } })
+  eq('本机同源页面照常 200', loopback.status, 200)
 
-  // 桌面版：Electron 把界面挂在自定义协议 dsh-app://app 下，它的 Origin 不是 http，
-  // 早期只认回环 http 正则，会把桌面端自己的设置页 403 挡掉（页面报 Failed to fetch）。
-  const desk = await fetch(`${base}/api/state`, { headers: { origin: 'dsh-app://app' } })
-  eq('桌面版 dsh-app://app 能读状态', desk.status, 200)
-  eq('桌面版拿到回显的来源', desk.headers.get('access-control-allow-origin'), 'dsh-app://app')
-  const deskPre = await fetch(`${base}/api/state`, { method: 'OPTIONS', headers: { origin: 'dsh-app://app' } })
-  eq('桌面版预检 204', deskPre.status, 204)
-  eq('桌面版预检也回显来源', deskPre.headers.get('access-control-allow-origin'), 'dsh-app://app')
-  const deskPost = await fetch(`${base}/api/pool/rename`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', origin: 'dsh-app://app' },
-    body: JSON.stringify({ route: 'pool', name: 'pool' }),
+  const nope = await fetch(api('/api/nope'), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   })
-  eq('桌面版能改号池（说明整个管理接口都通了）', deskPost.status, 200)
-  // 壳层页面 dsh-app://shell 也是桌面端自己的页面，同样放行
-  const shell = await fetch(`${base}/api/state`, { headers: { origin: 'dsh-app://shell' } })
-  eq('桌面壳层 dsh-app://shell 能读状态', shell.status, 200)
-  eq('壳层拿到回显的来源', shell.headers.get('access-control-allow-origin'), 'dsh-app://shell')
-  // 放行 dsh-app 不能顺带放行别的自定义协议或伪造形式
-  for (const badOrigin of ['dsh-app://other', 'dsh-app://app.evil.com', 'dsh-app://app/x', 'file://', 'app://app', 'dsh-app://shell.evil']) {
-    const r = await fetch(`${base}/api/state`, { headers: { origin: badOrigin } })
-    eq(`非本机来源被拒：${badOrigin}`, r.status, 403)
-  }
+  eq('未知接口 404', nope.status, 404)
+  const wrongMethod = await fetch(api('/api/pool/create'))
+  eq('只支持 GET/POST 的接口用 GET 调给 405', wrongMethod.status, 405)
 
   dispose()
-  await new Promise(resolve => setTimeout(resolve, 100))
+  eq('卸载后路由被撤掉', webRoutes.length, 0)
 }
 
-// 3o2. 拖动排序（move-to）+ 用量统计 + 宿主主题：面板要能拿到这三样
+// 3o2. 拖动排序（move-to）+ 用量统计：面板要能拿到这两样
 {
-  const port = 4178
   const withUsage = fakeInner(async function* () {
     // 等一下再吐首个 chunk：首字延迟要有非零的实测值，不能是 0。
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -1007,7 +1033,7 @@ async function mountPlugin(config, inners, extra = {}) {
     yield { type: 'usage', usage: { inputTokens: 600, outputTokens: 60, cacheReadTokens: 540 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   })
-  const { registered, dispose } = await mountPlugin(
+  const { registered, dispose, base } = await mountPlugin(
     {
       route: 'pool',
       members: [
@@ -1015,19 +1041,17 @@ async function mountPlugin(config, inners, extra = {}) {
         { label: 'a2', provider: 'a', model: 'm' },
         { label: 'a3', provider: 'a', model: 'm' },
       ],
-      panelPort: port,
-      panelEnabled: true,
     },
     { a: withUsage },
+    { web: true },
   )
-  await new Promise(resolve => setTimeout(resolve, 300))
-  const base = `http://127.0.0.1:${port}`
-  const post = (path, body) => fetch(`${base}${path}`, {
+  const api = path => `${base}${ROUTE_PREFIX}${path}`
+  const post = (path, body) => fetch(api(path), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   })
-  const readState = async () => (await (await fetch(`${base}/api/state`)).json())
+  const readState = async () => (await (await fetch(api('/api/state'))).json())
   const labels = async () => (await readState()).pools[0].members.map(member => member.label)
 
   eq('拖动排序/初始顺序', (await labels()).join(','), 'a1,a2,a3')
@@ -1074,67 +1098,33 @@ async function mountPlugin(config, inners, extra = {}) {
   // 没跑过的成员不该凭空出现一串 0
   check('用量/没跑过的成员没有 usage', poolState.members.slice(1).every(member => member.usage === undefined))
 
-  // 宿主主题：读不到 state.json 也得给出 known:false，不能报错
-  const theme = (await readState()).theme
-  check('主题/状态里带 theme 字段', theme !== undefined && typeof theme === 'object')
-  check('主题/读不到时给 known:false 或读到给 known:true', typeof theme.known === 'boolean')
-
   dispose()
-  await new Promise(resolve => setTimeout(resolve, 100))
 }
 
-// 3o. 自更新接口：能读状态、能查新版、能拒绝往回装
+// 3o3. 自更新已移除：插件不再自己下载、替换文件，更新走 DS Bot / DSH 的官方插件通道
 {
-  const port = 4188
-  const { dispose } = await mountPlugin(
-    { route: 'pool', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+  const { dispose, base } = await mountPlugin(
+    { route: 'pool', members: [{ provider: 'a', model: 'm' }] },
     { a: okInner('A') },
+    { web: true },
   )
-  await new Promise(resolve => setTimeout(resolve, 300))
-  const base = `http://127.0.0.1:${port}`
-  const post = (path, body) => fetch(`${base}${path}`, {
+  const api = path => `${base}${ROUTE_PREFIX}${path}`
+  const post = (path, body) => fetch(api(path), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   })
 
-  const snapshot = await (await fetch(`${base}/api/update`)).json()
-  eq('更新/状态接口可用', snapshot.ok, true)
-  check('更新/带运行中版本', typeof snapshot.update.runningVersion === 'string', snapshot.update.runningVersion)
-  check('更新/带磁盘版本', typeof snapshot.update.installedVersion === 'string', snapshot.update.installedVersion)
-  eq('更新/刚装完不需要重启', snapshot.update.pendingRestart, false)
-  eq('更新/默认开着自动检查', snapshot.update.enabled, true)
-  eq('更新/默认源是发布站', snapshot.update.indexUrl, 'https://mymota.pro/dsh/index.json')
-  check('更新/白名单只有发布站', Array.isArray(snapshot.update.allowHosts) && snapshot.update.allowHosts.includes('mymota.pro'))
-
-  // 查一次：这里真连发布源。连不上就当跳过，不让离线环境判红。
-  const checked = await (await post('/api/update/check', {})).json()
-  eq('更新/检查接口可用', checked.ok, true)
-  if (checked.result.ok === true) {
-    check('更新/查到最新版本号', typeof checked.result.latestVersion === 'string', checked.result.latestVersion)
-    check('更新/检查后状态里有结论', checked.update.lastCheck !== null && checked.update.lastCheck !== undefined)
-  } else {
-    check('更新/连不上发布源也给中文原因', typeof checked.result.error === 'string' && checked.result.error.length > 0)
+  for (const gone of ['/api/update', '/api/update/check', '/api/update/apply', '/api/update/settings']) {
+    const res = await post(gone, {})
+    eq(`自更新接口已移除：POST ${gone}`, res.status, 404)
+    const body = await res.json()
+    eq(`自更新接口已移除：${gone} 报没有这个接口`, body.ok, false)
   }
-
-  // 往回装必须被拒：这条防的是"点了更新反而降级"。
-  const downgrade = await post('/api/update/apply', { version: '0.0.1' })
-  eq('更新/拒绝往回装', downgrade.status, 400)
-  const downgradeBody = await downgrade.json()
-  check('更新/拒绝时说明原因', /不往回装/.test(downgradeBody.error ?? ''), downgradeBody.error)
-
-  // 不可信的版本号不该被当成"要装的东西"直接下。
-  const bogus = await post('/api/update/apply', { version: '不是版本号' })
-  eq('更新/非法版本号被拒', bogus.status, 400)
-
-  // 设置开关只改内存。
-  const off = await (await post('/api/update/settings', { autoUpdateCheck: false })).json()
-  eq('更新/能关掉自动检查', off.update.enabled, false)
-  const on = await (await post('/api/update/settings', { autoUpdateCheck: true })).json()
-  eq('更新/能再打开', on.update.enabled, true)
+  const getUpdate = await fetch(api('/api/update'))
+  eq('自更新状态接口已移除（GET 不认）', getUpdate.status, 405)
 
   dispose()
-  await new Promise(resolve => setTimeout(resolve, 100))
 }
 
 // 3p. 服务商被删掉之后：成员标成「已删除」，轮转直接跳过它，能一键清出去
@@ -3372,7 +3362,6 @@ function assertLegalFailure(failure) {
 
 // 18e. 管理页接口 POST /api/pool/declare：界面上的「应用声明」就走它
 {
-  const port = 4198
   const inner = {
     providerInfo: p => ({ id: p, name: p }),
     providerRetryPolicy: () => undefined,
@@ -3383,16 +3372,16 @@ function assertLegalFailure(failure) {
     prepareCall: async (provider, model) => ({ model: { provider, id: model, name: model }, stream: () => okInner('A').stream() }),
     stream: () => okInner('A').stream(),
   }
-  const { dispose } = await mountPlugin(
-    { route: 'pool', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }], panelPort: port, panelEnabled: true },
+  const { dispose, base } = await mountPlugin(
+    { route: 'pool', model: 'DeepseekOGM', members: [{ provider: 'a', model: 'm' }] },
     { a: inner },
+    { web: true },
   )
-  await new Promise(resolve => setTimeout(resolve, 300))
-  const base = `http://127.0.0.1:${port}`
-  const post = (path, body) => fetch(`${base}${path}`, {
+  const api = path => `${base}${ROUTE_PREFIX}${path}`
+  const post = (path, body) => fetch(api(path), {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   })
-  const info0 = await (await fetch(`${base}/api/modelinfo`)).json()
+  const info0 = await (await fetch(api('/api/modelinfo'))).json()
   eq('声明接口/没声明前只报文字', (info0.resolved?.inputModalities || []).join(','), 'text')
 
   const set = await (await post('/api/pool/declare', { route: 'pool', contextWindow: 1000000, inputs: ['text', 'image'] })).json()
@@ -3401,13 +3390,13 @@ function assertLegalFailure(failure) {
   eq('声明接口/返回实际对外窗口', set.result.publicInfo?.contextWindow, 1000000)
   eq('声明接口/返回输入类型', (set.result.publicInfo?.inputModalities || []).join(','), 'text,image')
 
-  const stateJson = await (await fetch(`${base}/api/state`)).json()
+  const stateJson = await (await fetch(api('/api/state'))).json()
   const pool = stateJson.pools[0]
   eq('声明接口/状态接口里看得见声明窗口', pool.declaredContextWindow, 1000000)
   eq('声明接口/状态接口里 publicInfo 来源是声明', pool.publicInfo?.source, 'declared')
   eq('声明接口/advertised 仍是那一个对外模型号', (stateJson.advertised?.pool || []).join(','), 'DeepseekOGM')
 
-  const info1 = await (await fetch(`${base}/api/modelinfo`)).json()
+  const info1 = await (await fetch(api('/api/modelinfo'))).json()
   eq('声明接口/modelinfo 报 1M', info1.resolved?.context?.contextWindow, 1000000)
   eq('声明接口/modelinfo 的压缩判断用的是声明后的窗口', info1.compaction?.contextWindow, 1000000)
   eq('声明接口/modelinfo 报支持图片', (info1.resolved?.inputModalities || []).join(','), 'text,image')
@@ -3420,7 +3409,7 @@ function assertLegalFailure(failure) {
   // 坏值被拒，且不覆盖原来的声明
   const bad = await post('/api/pool/declare', { route: 'pool', contextWindow: '一百万' })
   eq('声明接口/坏窗口返回 400', bad.status, 400)
-  const still = await (await fetch(`${base}/api/state`)).json()
+  const still = await (await fetch(api('/api/state'))).json()
   eq('声明接口/坏值不改掉已有声明', still.pools[0].declaredContextWindow, 800000)
 
   // 清除：空串 / 0 / 空数组 / null

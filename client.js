@@ -8,15 +8,16 @@
 // 做第二层兜底，最后才是硬编码值。这样在 DS Bot 自绘设置页、DSH 原生设置页、
 // 以及一个 token 都没有的极简壳里都不会出现「白字白底」。
 //
-// 数据从本机管理接口 http://127.0.0.1:4111 读写（那个服务由 index.js 起），
-// 两边是同一套操作，所以页面上做的事和独立面板完全等价。
+// 数据走宿主自己的 Web 服务上的同源路由 /llm-key-pool（由 index.js 注册），
+// 页面与接口同源，不需要另开本地端口，也不受「只允许同源」的 CSP 影响。
 window.__ModuleLoader__.load({
   id: 'dsh-llm-key-pool',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const API = 'http://127.0.0.1:4111'
+    // 同源路由前缀：宿主 Web 服务上的 /llm-key-pool，下面各调用仍写 /api/...
+    const API = '/llm-key-pool'
 
     // 整套样式只写一次。写法照抄 ds-bot：第一层 DSH token，第二层 --bt-*，
     // 第三层才是字面量。局部变量收在 .klp 上，后面的规则一律引用局部变量。
@@ -47,7 +48,9 @@ window.__ModuleLoader__.load({
      以前底色借用"墨色"token，深色模式下那是浅色，配白字就成了白底白字。 */
   --klp-solid-fill:var(--klp-accent);
   --klp-solid-fill-hover:color-mix(in srgb,var(--klp-accent) 84%,var(--klp-ink));
-  --klp-solid-ink:#fff;
+  /* 实心按钮上的字色用宿主自己的「on-color」token：换主题、换强调色时由宿主保证
+     对比度，不再由插件从主题文件里算（同源后读不到宿主主题文件，也不需要读）。 */
+  --klp-solid-ink:var(--dsw-alias-label-on-color,var(--bt-main,#fff));
   --klp-bad-ink:#fff;
   --klp-font:var(--bt-font,var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif));
   --klp-mono:var(--bt-mono,var(--dsh-font-family-code-default,ui-monospace,Menlo,Consolas,"PingFang SC",monospace));
@@ -212,13 +215,6 @@ window.__ModuleLoader__.load({
 .klp-modal-title{margin:0;font-size:15px;line-height:22px;font-weight:600;color:var(--klp-ink)}
 .klp-modal-body{margin:0;font-size:13px;line-height:20px;color:var(--klp-ink2)}
 .klp-modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-/* 更新条：一行说清"现在跑的是哪版 / 有没有新版 / 要不要重启"。
-   配色全部沿用上面那套主题变量，不另立颜色。 */
-.klp-up{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 14px;border:.5px solid var(--klp-stroke);border-radius:var(--klp-r3);background:var(--klp-card);box-shadow:var(--klp-shadow);min-width:0}
-.klp-up-ink{font-size:12.5px;line-height:18px;color:var(--klp-ink2);min-width:0;overflow-wrap:anywhere}
-.klp-up-ink b{font-weight:600;color:var(--klp-ink)}
-.klp-up-ver{font-family:var(--klp-mono);font-size:11.5px;letter-spacing:0}
-.klp-up-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
 /* 设置页里给的宽度常常只有 600～700：这时不能让横向滚动把操作列推到看不见。
    做法是让操作列那几个按钮自己在原地变窄（少一点内边距、字号小半档），
    一排五颗仍然放得下，不改结构、也不折成好几行。 */
@@ -262,101 +258,6 @@ window.__ModuleLoader__.load({
       return h('button', props, label)
     }
 
-    // 算一个底色上该用黑字还是白字：拿实际要用的两个字色各算一次对比度，取高的。
-    // 注意不能用纯黑算——真正会用的是 #141414，和纯黑差一点，边界色上结论会翻。
-    function onInk(hex) {
-      const lum = value => {
-        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
-        if (!m) return null
-        const n = parseInt(m[1], 16)
-        const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
-        return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
-      }
-      const bg = lum(hex)
-      if (bg === null) return '#ffffff'
-      const ratio = ink => {
-        const l = lum(ink)
-        return (Math.max(bg, l) + 0.05) / (Math.min(bg, l) + 0.05)
-      }
-      return ratio('#ffffff') >= ratio('#141414') ? '#ffffff' : '#141414'
-    }
-
-    // 把颜色往目标色混一点，用来调亮/调暗状态色。
-    function shift(hex, toward, weight) {
-      const parse = value => {
-        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
-        return m === null ? null : [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)]
-      }
-      const a = parse(hex)
-      const b = parse(toward)
-      if (a === null || b === null) return hex
-      const c = a.map((v, i) => Math.round(v * weight + b[i] * (1 - weight)))
-      return `#${c.map(v => v.toString(16).padStart(2, '0')).join('')}`
-    }
-
-    // 让一个状态色在当前底色上够看得清：不够就一格一格往对比色靠，最多挪 60%。
-    // 绿和白卡只有 2.28:1、橙 2.15:1，直接用等于看不清；深色下原色本来就够，不动。
-    function readable(hex, dark) {
-      const parse = value => {
-        const m = /^#?([0-9a-f]{6})$/i.exec(value || '')
-        return m === null ? null : parseInt(m[1], 16)
-      }
-      const bgN = parse(dark ? '#0b0b0b' : '#ffffff')
-      const hexN = parse(hex)
-      if (bgN === null || hexN === null) return hex
-      const lumOf = n => {
-        const ch = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }
-        return 0.2126 * ch((n >> 16) & 255) + 0.7152 * ch((n >> 8) & 255) + 0.0722 * ch(n & 255)
-      }
-      const against = (a, b) => {
-        const la = lumOf(a)
-        const lb = lumOf(b)
-        return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
-      }
-      const toward = dark ? '#f2f2f2' : '#0d0d0d'
-      let best = hex
-      let bestRatio = against(hexN, bgN)
-      for (const weight of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]) {
-        const candidate = shift(hex, toward, weight)
-        const n = parse(candidate)
-        if (n === null) break
-        const ratio = against(n, bgN)
-        if (ratio > bestRatio) { best = candidate; bestRatio = ratio }
-        if (ratio >= 4.5) return candidate
-      }
-      return best
-    }
-
-    // 从 /api/state 的 theme 里取当前生效的强调色，给实心按钮和状态文字算一套颜色。
-    function solidStyle(theme, schemeTick) {
-      const t = theme
-      // schemeTick 变一次就重算一次：系统深浅色切换要立刻反映到颜色上。
-      void schemeTick
-      if (!t || t.known !== true || !t.light || !t.dark) return undefined
-      const isDark = t.mode === 'dark' ||
-        (t.mode !== 'light' && typeof window !== 'undefined' &&
-          window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      const palette = isDark ? t.dark : t.light
-      const out = {
-        // 状态文字不管主题给不给 accent 都要调，所以先把这一组铺上。
-        '--klp-ok-text': readable('#22c55e', isDark),
-        '--klp-warn-text': readable('#f59e0b', isDark),
-        '--klp-bad-text': readable(isDark ? '#f25a5a' : '#ec1313', isDark),
-        '--klp-bad-ink': onInk('#ec1313'),
-      }
-      const accent = palette && palette.accent
-      if (typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent)) {
-        // 强调色要同时覆盖 --klp-accent：优先级徽章、聚焦框、拖动落点都吃它。
-        // 以前只铺给了实心按钮，于是设置页的徽章是 DS Bot 的固定业务色（多半是蓝），
-        // 而独立面板读的是主题 accent（比如这套自建主题的绿）—— 两边颜色对不上。
-        out['--klp-accent'] = accent
-        out['--klp-solid-fill'] = accent
-        out['--klp-solid-fill-hover'] = `color-mix(in srgb, ${accent} 84%, ${isDark ? '#ffffff' : '#000000'})`
-        out['--klp-solid-ink'] = onInk(accent)
-      }
-      return out
-    }
-
     function sel(value, options, onChange, width, label) {
       return h('select', {
         className: 'klp-select',
@@ -373,7 +274,7 @@ window.__ModuleLoader__.load({
       const low = raw.toLowerCase()
       if (low.includes('failed to fetch') || low.includes('networkerror') ||
           low.includes('load failed') || low.includes('network request failed')) {
-        return '连不上号池服务（127.0.0.1:4111），插件可能已停用或端口被改'
+        return '连不上号池服务：插件可能已停用，或宿主还没就绪'
       }
       if (low.includes('the operation was aborted') || low.includes('aborted')) {
         return '请求超时，号池服务没有及时响应'
@@ -1571,23 +1472,6 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null)
       const [candidates, setCandidates] = React.useState([])
       const [error, setError] = React.useState(null)
-      // 自更新状态：磁盘版本、内存版本、有没有新版、装完要不要重启。
-      const [update, setUpdate] = React.useState(null)
-      // 更新相关的瞬时状态：正在查 / 正在装 / 刚才那步的结果。
-      const [updateBusy, setUpdateBusy] = React.useState(null)
-      const [updateNotice, setUpdateNotice] = React.useState(null)
-      // 系统深浅色切换时界面要立刻跟着变，不能等下次刷新。
-      // 用一个自增值当开关，主题还是 mode:system 时读它。
-      const [schemeTick, bumpScheme] = React.useState(0)
-
-      React.useEffect(() => {
-        if (typeof window === 'undefined' || !window.matchMedia) return undefined
-        const media = window.matchMedia('(prefers-color-scheme: dark)')
-        if (typeof media.addEventListener !== 'function') return undefined
-        const onChange = () => { bumpScheme(n => n + 1) }
-        media.addEventListener('change', onChange)
-        return () => { media.removeEventListener('change', onChange) }
-      }, [])
       // 自绘对话框，替掉原生 confirm/prompt：原生弹窗在 DS Bot 的窗口里会跑到
       // 渲染层之外，样式、深色模式和键盘行为都不受宿主控制。
       const [dialog, setDialog] = React.useState(null)
@@ -1635,15 +1519,12 @@ window.__ModuleLoader__.load({
 
       const refresh = React.useCallback(async () => {
         try {
-          const [next, list, version] = await Promise.all([
+          const [next, list] = await Promise.all([
             request('/api/state'),
             request('/api/candidates').catch(() => ({ providers: [] })),
-            // 更新信息拿不到不该拖垮整页：号池本身还能用。
-            request('/api/update').catch(() => null),
           ])
           setState(next)
           setCandidates(list.providers || [])
-          if (version !== null && version !== undefined) setUpdate(version.update ?? null)
           setError(null)
         } catch (failure) {
           setError(failure.message)
@@ -1745,96 +1626,6 @@ window.__ModuleLoader__.load({
 
       const style = h('style', { key: 'klp-style' }, CSS)
 
-      // 更新条。原则：默认完全不出现，只有真有事（有新版 / 装完待重启）才露出来。
-      const checkNow = async () => {
-        setUpdateBusy('check')
-        setUpdateNotice(null)
-        try {
-          const answer = await request('/api/update/check', {})
-          setUpdate(answer.update ?? null)
-          const result = answer.result ?? {}
-          if (result.ok === true && result.newer === true) {
-            setUpdateNotice({ tone: 'info', text: `有新版本 ${result.latestVersion}` })
-          } else {
-            setUpdateNotice(null)
-          }
-        } catch (_failure) {
-          setUpdateNotice(null)
-        } finally {
-          setUpdateBusy(null)
-        }
-      }
-
-      const installLatest = async () => {
-        const target = update?.lastCheck?.latestVersion
-        const confirmed = await ask({
-          kind: 'confirm',
-          title: '更新号池插件',
-          body: target === undefined
-            ? '下载并安装最新版？装完要重启 DS Bot 才生效。'
-            : `下载并安装 ${target}？装完要重启 DS Bot 才生效，当前号池配置和冷却记录不会丢。`,
-          confirmLabel: '开始更新',
-        })
-        if (confirmed === null) return
-        setUpdateBusy('install')
-        setUpdateNotice(null)
-        try {
-          const answer = await request('/api/update/apply', target === undefined ? {} : { version: target })
-          setUpdate(answer.update ?? null)
-          const result = answer.result ?? {}
-          setUpdateNotice({
-            tone: 'ok',
-            text: result.version === undefined
-              ? '更新完成，重启 DS Bot 后生效'
-              : `已装好 ${result.version}，重启 DS Bot 后生效`,
-          })
-        } catch (failure) {
-          setUpdateNotice({ tone: 'bad', text: failure.message })
-        } finally {
-          setUpdateBusy(null)
-        }
-      }
-
-      const updateBar = (() => {
-        if (update === null) return null
-        const running = update.runningVersion
-        const installed = update.installedVersion
-        const check = update.lastCheck
-        const newer = check !== undefined && check !== null && check.ok === true && check.newer === true
-        const pending = update.pendingRestart === true
-        // 更新通知条只在有新版、更新后待重启，或刚才操作有结果时显示。
-        // 平时收起来，避免每次打开设置都占一行。
-        if (!newer && !pending && updateNotice === null) return null
-        const versionText = installed !== undefined && installed !== running
-          ? `${installed}（正在跑 ${running}）`
-          : `${running ?? installed ?? '未知'}`
-        return h('div', { className: 'klp-up' },
-          h('span', { className: 'klp-up-ink' },
-            '号池插件 ',
-            h('b', { className: 'klp-up-ver' }, versionText),
-            pending ? ' · 已装好新版，重启 DS Bot 后生效' : ''),
-          updateNotice === null
-            ? null
-            : h('span', {
-              className: `klp-chip ${updateNotice.tone === 'bad' ? 'klp-bad' : updateNotice.tone === 'ok' ? 'klp-ok' : 'klp-warn'}`,
-            }, updateNotice.text),
-          newer && updateNotice === null
-            ? h('span', { className: 'klp-chip klp-warn' }, `新版 ${check.latestVersion}`)
-            : null,
-          h('span', { className: 'klp-up-acts' },
-            btn(updateBusy === 'check' ? '检查中…' : '检查更新', checkNow, {
-              disabled: updateBusy !== null || update.busy === true,
-            }),
-            newer || pending
-              ? btn(updateBusy === 'install' ? '安装中…' : (pending ? '重新安装' : '一键更新'), installLatest, {
-                solid: true,
-                disabled: updateBusy !== null || update.busy === true,
-              })
-              : null,
-          ),
-        )
-      })()
-
       const dialogNode = dialog === null ? null : h('div', {
         className: 'klp-scrim',
         role: 'presentation',
@@ -1882,22 +1673,18 @@ window.__ModuleLoader__.load({
           state === null ? '读取中…' : `${pools.length} 个号池 · 已挂上 ${(state.registered || []).length} 条路由`),
       )
 
-      // schemeTick 只用来让系统深浅色切换时重算一遍样式。
-      const themeStyle = solidStyle(state === null ? null : state.theme, schemeTick)
-
       if (error !== null) {
-        return h('div', { className: 'klp', style: themeStyle }, style, head, band,
-          h('p', { className: 'klp-err' }, `连不上号池服务（127.0.0.1:4111）：${error}`),
-          h('p', { className: 'klp-note' }, 'DSH 里那条 llm-key-pool 插件如果被禁用，或者端口被改过，这里就读不到。'),
+        return h('div', { className: 'klp' }, style, head, band,
+          h('p', { className: 'klp-err' }, `连不上号池服务：${error}`),
+          h('p', { className: 'klp-note' }, 'DSH 里那条 llm-key-pool 插件如果被禁用或刚装好还没重启，这里就读不到。'),
           dialogNode,
         )
       }
 
-      return h('div', { className: 'klp', style: themeStyle },
+      return h('div', { className: 'klp' },
         style,
         head,
         band,
-        updateBar,
         h('p', { className: 'klp-note' },
           '每个号池在模型选择器里是一条独立线路：成员、顺序、冷却各记各的。点「复制」得到一个新池，再改名即可。'),
         pools.length === 0 && state !== null
@@ -1942,21 +1729,9 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // 本地修补（+sumiline 后缀就是它的记号）：DS Bot 主页面的 CSP 只允许
-    // connect-src 'self' blob:，原版 React 区块在 DS Bot 里直接 fetch
-    // http://127.0.0.1:4111 会被浏览器拦掉（页面显示"连不上号池服务"）。
-    // CSP 允许 frame-src http://127.0.0.1:*，所以宿在 DS Bot 里时改嵌独立面板页。
-    // 判据是 DS Bot 注入的 window.dsBotApp：DSH 原生界面没有它，继续走原版 React 区块。
-    // 注意：自动更新会整包覆盖 client.js，这个修补会丢 —— runUpdateInstall 里有防覆盖保护。
-    const FrameSection = () => h('div', {
-      className: 'klp',
-      style: { padding: '0 0 10px' },
-    }, h('iframe', {
-      title: '号池管理',
-      src: 'http://127.0.0.1:4111/',
-      style: { width: '100%', height: 'min(80vh, 860px)', minHeight: '560px', border: '0', borderRadius: '12px', background: '#111' },
-    }))
-    const Section = window.dsBotApp !== undefined ? FrameSection : PoolSection
+    // 数据接口是宿主自己 Web 服务上的同源路由（见文件顶部 API 常量），
+    // DS Bot 桌面窗口和 DSH 原生界面都直接渲染这块 React 区块，不再嵌 iframe。
+    const Section = PoolSection
 
     return {
       inject: ['slots'],

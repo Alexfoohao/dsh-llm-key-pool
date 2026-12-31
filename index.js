@@ -28,21 +28,19 @@
 //      后的下一次重试就会成功，用户不需要重发消息。
 
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import {
-  DEFAULT_ALLOW_HOSTS,
-  DEFAULT_INDEX_URL,
-  checkUpdate,
-  downloadVerified,
-  installBundle,
-  readVersionAt,
-} from './updater.js'
 
 export const name = 'llm-key-pool'
 export const inject = ['llm']
+
+/**
+ * 界面接口挂在宿主自己的 Web 服务上（同源路由），不再另开 127.0.0.1:4111。
+ * DS Bot 桌面窗口的页面就是宿主的 web 页面（同源），所以界面直接 fetch 同源
+ * 路径即可，不用跨域、也不受「只允许同源」的 CSP 影响；插件被停用或卸载时
+ * 路由随之消失，不会留下一个常驻端口。
+ */
+export const ROUTE_PREFIX = '/llm-key-pool'
 
 const STATE_VERSION = 4
 const DEFAULT_ROUTE = 'pool'
@@ -52,7 +50,6 @@ const DEFAULT_DISPLAY_NAME = '号池 1'
  * 换成员对上层透明。默认沿用 deepseek-v4.1-flash，老会话与默认模型配置不用改。
  */
 const DEFAULT_PUBLIC_MODEL = 'deepseek-v4.1-flash'
-const DEFAULT_PANEL_PORT = 4111
 /** provider route 允许的字符：路由名会进设置页和 URL 之外的地方，保守一点。 */
 const ROUTE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -925,18 +922,6 @@ export function resolveConfig(config = {}) {
     contextWindowCap: asPositiveNumber(config.contextWindowCap, undefined),
     /** true = 启动时忽略状态文件里的号池定义，用配置里的重新种一遍。 */
     reseed: config.reseed === true,
-    panelPort: Math.trunc(asPositiveNumber(config.panelPort, DEFAULT_PANEL_PORT)),
-    panelEnabled: config.panelEnabled !== false,
-    /**
-     * 自动检查新版：默认开。启动 90 秒后查一次，之后每 6 小时一次。
-     * 只查不装 —— 装不装由用户在界面上点，插件不会自己换掉正在跑的代码。
-     */
-    autoUpdateCheck: config.autoUpdateCheck !== false,
-    updateIndexUrl: asString(config.updateIndexUrl, DEFAULT_INDEX_URL),
-    updateAllowHosts: Array.isArray(config.updateAllowHosts) && config.updateAllowHosts.length > 0
-      ? config.updateAllowHosts.filter(item => typeof item === 'string' && item.length > 0)
-      : DEFAULT_ALLOW_HOSTS,
-    updateCheckIntervalMs: Math.max(60_000, Math.trunc(asPositiveNumber(config.updateCheckIntervalMs, UPDATE_CHECK_INTERVAL_MS))),
     /**
      * 半开探测：冷却到期后不裸奔放回轮转，先按"全池只剩它才碰"的半开状态观察。
      * 默认开。关掉就回到旧行为：blockedUntil 一到点立刻满额放回。
@@ -947,84 +932,6 @@ export function resolveConfig(config = {}) {
      * 保住上游前缀缓存。默认开。关掉就每次请求都按轮转游标重新排。
      */
     stickyEnabled: config.stickyEnabled !== false,
-  }
-}
-
-/** 自动查新版的间隔：6 小时。发版不会一天十几次，查太勤只是白耗流量。 */
-const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
-
-/** 启动后多久做第一次自动检查：等宿主把界面画完再查，别抢启动带宽。 */
-const UPDATE_FIRST_CHECK_DELAY_MS = 90 * 1000
-
-/** 内置主题表：与 DS Bot 自己的 THEMES 一一对应。
- *  独立面板没有宿主页面，读不到 --bt-*，所以把宿主选中的那套颜色抄过来自己上色，
- *  保证"设置页里那块"和"独立面板"看起来是同一个产品。 */
-const HOST_THEMES = {
-  deepseek: {
-    light: { bg: '#fcfcfc', sidebar: '#f7f7f7', bubble: '#eeeeee', card: '#ffffff', text: '#141414', accent: '#4d6bfe' },
-    dark: { bg: '#141414', sidebar: '#1b1b1b', bubble: '#262626', card: '#1f1f1f', text: '#f2f2f2', accent: '#4d6bfe' },
-  },
-  mono: {
-    light: { bg: '#ffffff', sidebar: '#f9f9f9', bubble: '#f0f0f0', card: '#ffffff', text: '#0d0d0d', accent: '#0d0d0d' },
-    dark: { bg: '#0f0f0f', sidebar: '#171717', bubble: '#242424', card: '#1c1c1c', text: '#f4f4f4', accent: '#f4f4f4' },
-  },
-  paper: {
-    light: { bg: '#faf9f5', sidebar: '#f3f0e8', bubble: '#ebe7dc', card: '#ffffff', text: '#1f1e1b', accent: '#d97757' },
-    dark: { bg: '#1f1e1b', sidebar: '#262521', bubble: '#34322d', card: '#2a2925', text: '#f3f0e8', accent: '#e08a6d' },
-  },
-  moonlight: {
-    light: { bg: '#f7f9fc', sidebar: '#eef2f8', bubble: '#e5ebf5', card: '#ffffff', text: '#121826', accent: '#1e86ff' },
-    dark: { bg: '#0b1020', sidebar: '#10172a', bubble: '#1a2340', card: '#141c33', text: '#e8edf7', accent: '#4f9dff' },
-  },
-  fei: {
-    light: { bg: '#faf6ee', sidebar: '#f3ede2', bubble: '#efe8db', card: '#fdfbf7', text: '#211f1b', accent: '#1e8294' },
-    dark: { bg: '#1d1c19', sidebar: '#23221e', bubble: '#2d2b26', card: '#27251f', text: '#f2ede3', accent: '#3fa9ba' },
-  },
-}
-
-/**
- * 读宿主的主题：DS Bot 存在 bot/state.json 的 prefs 里 —— theme 是主题 id（内置的
- * 那几个，或者用户自建的 my-xxx），accent 是用户单独挑的强调色，appearance.mode
- * 是 light/dark（没有就是跟随系统）。
- * 读不到就返回空对象，面板退回自己那两套默认，绝不因为读不到就白屏。
- */
-function hostAppearance() {
-  try {
-    const statePath = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'bot', 'state.json')
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
-    const prefs = parsed?.prefs
-    if (prefs === null || typeof prefs !== 'object') return { known: false }
-    const themes = { ...HOST_THEMES }
-    // 用户自建主题：prefs.themes 里的 my-xxx，字段和内置的一样。
-    if (prefs.themes !== null && typeof prefs.themes === 'object') {
-      for (const [id, theme] of Object.entries(prefs.themes)) {
-        if (typeof id === 'string' && id.startsWith('my-') && theme !== null && typeof theme === 'object') {
-          themes[id] = theme
-        }
-      }
-    }
-    const id = typeof prefs.theme === 'string' && themes[prefs.theme] !== undefined ? prefs.theme : 'deepseek'
-    const theme = themes[id]
-    const accent = typeof prefs.accent === 'string' && /^#[0-9a-f]{6}$/i.test(prefs.accent) ? prefs.accent : undefined
-    const mode = prefs.appearance?.mode === 'dark' || prefs.appearance?.mode === 'light'
-      ? prefs.appearance.mode
-      : 'system'
-    const pick = side => {
-      const from = theme?.[side]
-      if (from === null || typeof from !== 'object') return undefined
-      const out = {}
-      for (const key of ['bg', 'sidebar', 'bubble', 'card', 'text']) {
-        if (typeof from[key] === 'string') out[key] = from[key]
-      }
-      const own = typeof from.accent === 'string' ? from.accent : undefined
-      // 用户单独挑的强调色优先于主题自带的那一个。
-      if (accent !== undefined) out.accent = accent
-      else if (own !== undefined) out.accent = own
-      return Object.keys(out).length === 0 ? undefined : out
-    }
-    return { known: true, id, mode, light: pick('light'), dark: pick('dark') }
-  } catch {
-    return { known: false }
   }
 }
 
@@ -3674,249 +3581,48 @@ export function apply(ctx, rawConfig = {}) {
     },
   }
 
-  // ---- 自更新：查新版 / 下载校验 / 换文件 / 回滚 ----
+  // ---- 界面接口：挂在宿主自己的 Web 服务上（同源路由），不再另开本地端口 ----
+  //
+  // DS Bot / DSH 的 Web 页面和这个接口是同一个源（http://127.0.0.1:<宿主端口>）：
+  // 页面里 fetch('/llm-key-pool/api/...') 天然同源，不受「connect-src 只允许同源」
+  // 的 CSP 限制，也不需要为跨域放行任何来源。路由自己先过宿主的 connection
+  // 登录/同源校验（requestRejection），只有已登录的宿主本人页面能调；插件停用
+  // 或卸载时路由随 effect 一起撤销，不留常驻端口。
 
-  /**
-   * 插件自己所在的目录。装上之后就是 C:\Users\Administrator\.dsh\plugins\llm-key-pool
-   * 这一类路径 —— 换文件换的是"下次启动会加载的那份"，不是内存里的这份。
-   */
-  const pluginDir = dirname(fileURLToPath(import.meta.url))
-
-  /** 运行中进程的版本（内存里的这份，不是磁盘上的）。 */
-  const runningVersion = (() => {
-    try {
-      return JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version
-    } catch {
-      return undefined
+  function attachApi(apiCtx) {
+    const webServer = apiCtx?.webServer ?? apiCtx?.get?.('webServer')
+    const connection = apiCtx?.connection ?? apiCtx?.get?.('connection')
+    if (webServer === undefined || typeof webServer.register !== 'function') return
+    // 宿主把「登录校验 + Host/Origin 同源围栏」放在 connection 服务上
+    // （requestRejection：没登录 401、外站来源 403）。没有它就不挂路由 ——
+    // 宁可界面报「连不上」，也不能开一个谁都能调的管理接口。
+    if (connection === undefined || typeof connection.requestRejection !== 'function') {
+      plugin.log('warn', '宿主没有提供 connection 服务，号池界面接口未挂载')
+      return
     }
-  })()
-
-  const packageName = (() => {
-    try {
-      return JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).name
-    } catch {
-      return 'dsh-llm-key-pool'
-    }
-  })()
-
-  /**
-   * 更新状态。只活在内存里：这是"这一次进程看到过什么"，不该落盘 ——
-   * 落盘之后重启会读到上一次的旧结论，反而骗人。
-   */
-  const updateState = {
-    /** 最近一次检查的结论（checkUpdate 的返回值）。 */
-    lastCheck: undefined,
-    /** 正在下载/安装时为 true，避免连点两下同时换目录。 */
-    busy: false,
-    /** 最近一次安装的结果或错误。 */
-    lastResult: undefined,
-    /** 磁盘上的版本（每次读，不缓存 —— 装完要立刻反映出来）。 */
-    installedVersion: undefined,
-    /** 自动检查的定时器。 */
-    timer: undefined,
-  }
-
-  function diskVersion() {
-    return readVersionAt(pluginDir) ?? runningVersion
-  }
-
-  function updateSnapshot() {
-    const running = runningVersion
-    const installed = diskVersion()
-    return {
-      enabled: config.autoUpdateCheck,
-      indexUrl: config.updateIndexUrl,
-      allowHosts: [...config.updateAllowHosts],
-      runningVersion: running,
-      installedVersion: installed,
-      /**
-       * 磁盘上已经是新版、但进程还在跑旧代码 —— 这时候界面上要明说
-       * 「重启 DS Bot 才生效」，不能让用户以为已经用上了。
-       */
-      pendingRestart: installed !== undefined && running !== undefined && installed !== running,
-      busy: updateState.busy,
-      lastCheck: updateState.lastCheck,
-      lastResult: updateState.lastResult,
-    }
-  }
-
-  /** 查一次。不改任何东西，纯粹拿结论。 */
-  async function runUpdateCheck() {
-    const result = await checkUpdate({
-      packageName,
-      currentVersion: diskVersion() ?? runningVersion ?? '0.0.0',
-      indexUrl: config.updateIndexUrl,
-      allowHosts: config.updateAllowHosts,
-    })
-    updateState.lastCheck = result
-    updateState.installedVersion = diskVersion()
-    return result
-  }
-
-  /**
-   * 装新版：下载 → 校验 SHA256 → 解包 → 备份 → 换目录。
-   *
-   * 只换磁盘上的文件，不动正在跑的代码。换完 pendingRestart 会变成 true，
-   * 界面提示用户重启 DS Bot。重启是停机动作，插件不自己做。
-   */
-  async function runUpdateInstall(requestedVersion) {
-    if (updateState.busy) throw new Error('已经有一次更新在进行中，等它结束')
-    updateState.busy = true
-    updateState.lastResult = undefined
-    try {
-      const check = updateState.lastCheck ?? await runUpdateCheck()
-      if (check.ok !== true) throw new Error(check.error ?? '查不到更新源')
-      const target = typeof requestedVersion === 'string' && requestedVersion.length > 0
-        ? requestedVersion
-        : check.latestVersion
-      if (target === undefined) throw new Error('不知道要装哪个版本')
-      if (compareUpdateVersions(target, diskVersion() ?? runningVersion) <= 0) {
-        throw new Error(`磁盘上已经是 ${diskVersion()}，不往回装 ${target}`)
-      }
-      // 本地修补保护（+sumiline 后缀）：这份安装带不能丢的修补（client.js 的 iframe 壳、
-      // 以及号池对外声明功能），自动更新会整包覆盖成上游原版，把修补静默抹掉。
-      // 所以只要磁盘/运行中的版本带 "+" 后缀，就直接拒绝自动覆盖，改为手动升级。
-      const patched = diskVersion() ?? runningVersion
-      if (typeof patched === 'string' && patched.includes('+')) {
-        throw new Error(`当前装的是本地修补版 ${patched}，自动更新会整包覆盖、把本地修补抹掉；已拒绝安装 ${target}。请手动升级（或先关掉自动检查）`)
-      }
-      const downloaded = await downloadVerified(
-        // 边车 .sha256 要跟着同一个地址走，所以主/备两个都试。
-        [check.tarballUrl, check.tarballUrlFallback],
-        { allowHosts: config.updateAllowHosts },
-      )
-      const installed = await installBundle({
-        targetDir: pluginDir,
-        buffer: downloaded.buffer,
-        expectName: packageName,
-        expectVersion: target,
-      })
-      updateState.installedVersion = installed.installedVersion
-      updateState.lastCheck = { ...check, currentVersion: installed.installedVersion, newer: false }
-      updateState.lastResult = {
-        ok: true,
-        version: installed.installedVersion,
-        from: check.currentVersion,
-        sha256: downloaded.sha256,
-        source: downloaded.url,
-        backupPath: installed.backupPath,
-        removed: installed.removed,
-        /** 换完必须重启宿主才生效。 */
-        restartRequired: true,
-      }
-      plugin.log('info', `号池插件已更新到 ${installed.installedVersion}（重启 DS Bot 后生效）`)
-      return updateState.lastResult
-    } catch (error) {
-      updateState.lastResult = { ok: false, error: String(error?.message ?? error) }
-      throw error
-    } finally {
-      updateState.busy = false
-    }
-  }
-
-  /** 本地比较版本用的小包装：和更新器同一套规则。 */
-  function compareUpdateVersions(left, right) {
-    const parse = value => String(value ?? '').trim().replace(/^v/i, '').split(/[.+-]/).map(part => Number.parseInt(part, 10))
-    const a = parse(left)
-    const b = parse(right)
-    for (let index = 0; index < 3; index += 1) {
-      const x = Number.isFinite(a[index]) ? a[index] : 0
-      const y = Number.isFinite(b[index]) ? b[index] : 0
-      if (x !== y) return x < y ? -1 : 1
-    }
-    return 0
-  }
-
-  /** 排上自动检查：启动 90 秒后第一次，之后每 updateCheckIntervalMs 一次。 */
-  function scheduleUpdateCheck() {
-    if (!config.autoUpdateCheck) return
-    const tick = async () => {
-      try {
-        const result = await runUpdateCheck()
-        if (result.ok && result.newer) {
-          plugin.log('info', `号池插件有新版本 ${result.latestVersion}（当前 ${result.currentVersion}）`)
+    const register = () => webServer.register({
+      kind: 'prefix',
+      path: ROUTE_PREFIX,
+      handler: (req, res) => {
+        const rejection = connection.requestRejection(req)
+        if (rejection !== undefined) {
+          res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+          return
         }
-      } catch (error) {
-        // 自动检查失败不打扰任何人：可能只是没网。用户手动点「检查」才需要看到错。
-        plugin.log('info', `自动检查更新没成功：${String(error?.message ?? error)}`)
-      }
-    }
-    const kickoff = setTimeout(() => { void tick() }, UPDATE_FIRST_CHECK_DELAY_MS)
-    const repeating = setInterval(() => { void tick() }, config.updateCheckIntervalMs)
-    if (typeof kickoff?.unref === 'function') kickoff.unref()
-    if (typeof repeating?.unref === 'function') repeating.unref()
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(function* disposeUpdateCheck() {
-        yield () => {
-          clearTimeout(kickoff)
-          clearInterval(repeating)
-        }
-      })
-    } else {
-      // 没有 effect 通道时至少别把定时器挂着跑 —— 进程退出时清掉。
-      process.once('exit', () => { clearTimeout(kickoff); clearInterval(repeating) })
-    }
-  }
-
-  scheduleUpdateCheck()
-
-  // ---- 本地管理页：复制 / 改名 / 排序 / 增删成员 ----
-
-  if (config.panelEnabled) {
-    const server = createServer((req, res) => {
-      handlePanelRequest(req, res).catch((error) => {
-        sendJson(res, 500, { ok: false, error: scrubSecrets(String(error?.message ?? error)).slice(0, 300) })
-      })
+        handlePanelRequest(req, res).catch((error) => {
+          if (!res.headersSent) sendJson(res, 500, { ok: false, error: scrubSecrets(String(error?.message ?? error)).slice(0, 300) })
+          else res.end()
+        })
+      },
     })
-    server.on('error', (error) => {
-      plugin.log('warn', `管理页起不来（端口 ${config.panelPort}）：${error?.message ?? error}`)
-    })
-    try {
-      server.listen(config.panelPort, '127.0.0.1', () => {
-        plugin.log('info', `号池管理页：http://127.0.0.1:${config.panelPort}/`)
-      })
-    } catch (error) {
-      plugin.log('warn', `管理页监听失败：${error?.message ?? error}`)
-    }
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(function* disposePanel() {
-        yield () => {
-          try { server.close() } catch { /* 已经关掉了 */ }
-        }
-      })
-    }
+    if (typeof apiCtx.effect === 'function') apiCtx.effect(register, 'llm-key-pool: api route')
+    else register()
   }
-
-  // 只放行两类本机页面读这个管理接口，不回 '*'：
-  //   1. 回环 http 页面（浏览器里打开的独立面板、dsh web）
-  //   2. 桌面端渲染进程的 dsh-app://app —— Electron 桌面版把界面挂在自定义协议下，
-  //      它不是 http 来源，上面的回环正则匹配不到，会连自己的设置页都被 403 挡掉。
-  // 外站网页伪造不了这个 Origin（浏览器禁止页面自定义 Origin 头），所以放行它是安全的。
-  const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
-  // 桌面端把界面挂在自定义协议下：设置页在 dsh-app://app，壳层页面在 dsh-app://shell。
-  const DESKTOP_ORIGIN = /^dsh-app:\/\/(app|shell)$/i
-  const OWN_ORIGIN = origin =>
-    typeof origin === 'string' && (LOOPBACK_ORIGIN.test(origin) || DESKTOP_ORIGIN.test(origin))
-
-  function corsHeaders(req) {
-    const headers = {
-      'access-control-allow-methods': 'GET, POST, OPTIONS',
-      'access-control-allow-headers': 'content-type',
-      'access-control-max-age': '600',
-      vary: 'origin',
-    }
-    const origin = req?.headers?.origin
-    if (OWN_ORIGIN(origin)) {
-      headers['access-control-allow-origin'] = origin
-    }
-    return headers
-  }
-
-  // 带 Origin 的请求必须是本机页面发起的；没有 Origin（本机命令行、curl、真机探针）放行。
-  function originAllowed(req) {
-    const origin = req?.headers?.origin
-    if (origin === undefined || origin === '') return true
-    return OWN_ORIGIN(origin)
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer', 'connection'], (apiCtx) => attachApi(apiCtx))
+  } else if (ctx.get?.('webServer') !== undefined) {
+    attachApi(ctx)
   }
 
   function sendJson(res, code, value) {
@@ -3924,11 +3630,7 @@ export function apply(ctx, rawConfig = {}) {
     res.writeHead(code, {
       'content-type': 'application/json; charset=utf-8',
       'content-length': Buffer.byteLength(body),
-      // 管理接口一条请求一条连接：keep-alive 复用会在 Windows 上偶发 ECONNRESET，
-      // 表现成"点按钮偶尔失败"。
-      connection: 'close',
       'cache-control': 'no-store',
-      ...corsHeaders(res.req),
     })
     res.end(body)
   }
@@ -3987,35 +3689,18 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function handlePanelRequest(req, res) {
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${config.panelPort}`)
-    const path = url.pathname
+    // 登录与同源围栏已在 attachApi 里由宿主的 connection.requestRejection 把过关。
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const full = url.pathname
+    const path = full.startsWith(ROUTE_PREFIX) ? full.slice(ROUTE_PREFIX.length) || '/' : full
 
-    if (req.method === 'OPTIONS') {
-      // 跨域预检：DSH 设置页里的号池区块发 JSON 前会先来这一下。
-      res.writeHead(204, { connection: 'close', ...corsHeaders(req) })
-      res.end()
-      return
-    }
-
-    // 非本机页面发起的跨站请求一律拒掉（防别的网页借你浏览器动号池）。
-    if (!originAllowed(req)) {
-      sendJson(res, 403, { ok: false, error: '只接受本机页面访问' })
-      return
-    }
-
-    if (req.method === 'GET' && path === '/favicon.ico') {
-      // 没有图标就明确说没有，别让页面控制台一直挂一个 405。
-      res.writeHead(204, { connection: 'close' })
-      res.end()
-      return
-    }
-
+    // 同源备用页：浏览器直接开 http://127.0.0.1:<宿主端口>/llm-key-pool/ 能看，
+    // 和 DS Bot 里的设置页共用同一套接口。平时用设置页就行。
     if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
       const html = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'content-length': Buffer.byteLength(html),
-        connection: 'close',
         'cache-control': 'no-store',
       })
       res.end(html)
@@ -4037,22 +3722,13 @@ export function apply(ctx, rawConfig = {}) {
       }
       sendJson(res, 200, {
         ok: true,
-        panelPort: config.panelPort,
         tools: [...registeredToolNames],
         advertised,
         registered: registeredRoutes,
         blocked: [...blocked.entries()].map(([route, why]) => ({ route, why })),
         syncError: lastSyncError ?? null,
-        // 宿主现在用的是哪套主题（含深浅），独立面板照着它上色。读不到就是 known:false。
-        theme: hostAppearance(),
         pools: plugin.snapshotAll(),
       })
-      return
-    }
-
-    if (req.method === 'GET' && path === '/api/update') {
-      // 更新状态：磁盘版本、内存版本、上次检查结论、是否在忙。
-      sendJson(res, 200, { ok: true, update: updateSnapshot() })
       return
     }
 
@@ -4235,23 +3911,6 @@ export function apply(ctx, rawConfig = {}) {
           sendJson(res, 200, { ok: true, result })
           return
         }
-        case '/api/update/check': {
-          const result = await runUpdateCheck()
-          sendJson(res, 200, { ok: true, result, update: updateSnapshot() })
-          return
-        }
-        case '/api/update/apply': {
-          const result = await runUpdateInstall(body.version)
-          sendJson(res, 200, { ok: true, result, update: updateSnapshot() })
-          return
-        }
-        case '/api/update/settings': {
-          // 只改内存里的开关，不写回宿主配置 —— 这类的持久化交给 patch 文件，
-          // 插件不擅自改用户的 profile 配置。
-          if (typeof body.autoUpdateCheck === 'boolean') config.autoUpdateCheck = body.autoUpdateCheck
-          sendJson(res, 200, { ok: true, update: updateSnapshot() })
-          return
-        }
         default:
           sendJson(res, 404, { ok: false, error: `没有这个接口：${path}` })
       }
@@ -4285,7 +3944,6 @@ export function apply(ctx, rawConfig = {}) {
       output: jsonOutput({
         pools: { type: 'array', items: { type: 'object' } },
         registered: { type: 'array', items: { type: 'string' } },
-        panel: { type: 'string' },
       }),
       async execute() {
         await plugin.warmCapacity(pools)
@@ -4324,7 +3982,6 @@ export function apply(ctx, rawConfig = {}) {
             })),
           })),
           registered: registeredRoutes,
-          panel: config.panelEnabled ? `http://127.0.0.1:${config.panelPort}/` : '',
         }
       },
     })

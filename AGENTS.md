@@ -28,16 +28,18 @@
 ```powershell
 # 全量离线自测（不需要启动 DSH；node 24 直接跑即可）
 cd H:\AAAAAAAAAAAAAAAAA\DS工作区\projects\keypool
-node test.mjs          # 宿主侧
+node test.mjs          # 宿主侧（含同源管理接口）
 node test-client.mjs   # 客户端
 node test-040.mjs
-node test-updater.mjs
 ```
 
 ## 已知坑
 
-- DS Bot 设置页主页面 CSP 只放行同源请求，直接 `fetch http://127.0.0.1:4111` 会被拦。0.7.0 起
-  `client.js` 在 DS Bot 里用 iframe 内嵌本地面板绕过（判据 `window.dsBotApp`），DSH 原生界面仍走 React 区块。
-  **以后升级上游版本时这条修补必须一起带上**（本地修补版用 `+sumiline.N` 后缀标记，更新器会拒绝自动覆盖）。
-- 管理页端口 4111 写死在默认配置里，多个实例（新版 DS Bot / 旧版 DeepSeek Harness）同时开会抢端口。
+- 0.7.1 起管理接口挂在宿主自己的 Web 服务上（同源前缀 `/llm-key-pool`，经 `ctx.inject(['webServer', 'connection'])`
+  注册，先用宿主的 `connection.requestRejection` 做登录 / 同源校验），不再另开 4111 端口，也不再嵌 iframe。
+  `client.js` 与 `panel.html` 都走同源前缀；实心按钮字色用宿主的 `--dsw-alias-label-on-color` token。
+- 自更新（`updater.js`、更新条、`/api/update*`、`autoUpdateCheck` 等配置）已在 0.7.1 删除；升级走 DS Bot / DSH 的官方插件通道。
+  不要再把更新器加回来（官方收录仓库审核明确不允许插件自更新）。
+- 测试用 `mountPlugin(..., { web: true })` 起一个假宿主 Web 服务（前缀路由 + 假 connection 鉴权）来测管理接口；
+  测试里的 `ctx.effect` 同时支持 generator 与直接返回 disposer 两种写法。
 - 上游 `client.js` / `index.js` 历史上带 UTF-8 BOM，`package.json` 也曾经带 BOM 导致严格 JSON 解析失败；发布前检查 BOM。

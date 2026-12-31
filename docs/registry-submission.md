@@ -24,6 +24,19 @@ DS Bot 读到的每条 dsh 插件，安装规格必须是**固定版本**：npm 
   `github:Alexfoohao/dsh-llm-key-pool#8f5485e652ec3962322b5ddaf5adf7bc5940f89e` 拉 0.7.0（和发版站 tgz 同一份代码）
 - 以后每发一版：更新 `manifests/dsh-llm-key-pool.json` 的 `version` 与 `install.spec` 的 commit，重新 build 再提 PR（或等维护者同意后由发版岗同步）
 
+## 审核反馈与 0.7.1（2026-12-31）
+
+PR #23 收到 4 条反馈：Fei2411 的 P1（删了另两个插件 featured）是误报；klarkxy 要求中文描述精简到 40–80 字、不写回环地址、补「内置更新检查」并同步 registry.json；
+Gemini App 提了两个需要维护者拍板的问题（自带 updater 从 mymota.pro 下载新包、默认监听 4111 端口）；Margo approved。
+
+用户 12-31 决定：**4111 端口直接取消、取消从 mymota.pro 下载新包（后续走官方更新）、其他按反馈改、先不回帖等消息**。据此做了 0.7.1：
+
+- 管理接口改挂宿主 Web 服务同源路由 `/llm-key-pool`，不再开 4111 端口；界面不再嵌 iframe。
+- 删除 `updater.js`、更新条、`/api/update*` 与更新相关配置，不再自带下载更新。
+- 清单描述（中英）按反馈重写：去掉 4111 地址与「内置更新检查」，中英信息对齐；中文 72 字。
+- 根目录 `registry.json` 已同步为 0.7.1 的新描述；`install.spec` 的 40 位提交号要等 0.7.1 本地提交后填。
+- PR #23 分支的 `manifests/dsh-llm-key-pool.json` 与 `registry.json` 尚未更新（等用户发话后再推）。
+
 ## 本机验证记录（2026-12-30）
 
 - 用官方仓库的 `scripts/build-registry.mjs` 在临时 clone 里加了这份 manifest：`npm run build` 通过（13 个插件）、
