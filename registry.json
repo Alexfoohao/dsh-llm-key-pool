@@ -22,7 +22,7 @@
       "repository": "https://github.com/Alexfoohao/dsh-llm-key-pool",
       "install": {
         "packageName": "dsh-llm-key-pool",
-        "spec": "github:Alexfoohao/dsh-llm-key-pool#<待新提交>"
+        "spec": "github:Alexfoohao/dsh-llm-key-pool#faf975f79fbb1647dbee7b35d144f9f72c702b51"
       },
       "locales": {
         "zh": {
