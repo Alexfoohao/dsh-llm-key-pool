@@ -21,21 +21,33 @@ DS Bot 读到的每条 dsh 插件，安装规格必须是**固定版本**：npm 
   - 改动 2 个文件、+60 行：新增 `manifests/dsh-llm-key-pool.json`，重新生成 `registry.json`（多 1 条）
   - 状态 open、可合并（mergeable=true）；GitHub Actions 的「Validate Plugin Registry」显示 action_required（首次贡献者的工作流需仓库方批准才会跑），等维护者点批准或合并
 - 合并之后：DS Bot 的「社区插件」在下次拉取官方目录时出现「号池（多池 / 自动切换）」，点「安装」即按
-  `github:Alexfoohao/dsh-llm-key-pool#8f5485e652ec3962322b5ddaf5adf7bc5940f89e` 拉 0.7.0（和发版站 tgz 同一份代码）
+  `github:Alexfoohao/dsh-llm-key-pool#faf975f79fbb1647dbee7b35d144f9f72c702b51` 拉 0.7.0（和发版站 tgz 同一份代码）
 - 以后每发一版：更新 `manifests/dsh-llm-key-pool.json` 的 `version` 与 `install.spec` 的 commit，重新 build 再提 PR（或等维护者同意后由发版岗同步）
 
 ## 审核反馈与 0.7.1（2026-12-31）
 
-PR #23 收到 4 条反馈：Fei2411 的 P1（删了另两个插件 featured）是误报；klarkxy 要求中文描述精简到 40–80 字、不写回环地址、补「内置更新检查」并同步 registry.json；
+PR #23 收到 4 条反馈：Fei2411 的 P1（删了另两个插件 featured）是误报（上游提交 62d6c17 / #22 自己去掉的，本分支那两个文件与 main 一致）；
+klarkxy 要求中文描述精简到 40–80 字、不写回环地址、补「内置更新检查」并同步 registry.json；
 Gemini App 提了两个需要维护者拍板的问题（自带 updater 从 mymota.pro 下载新包、默认监听 4111 端口）；Margo approved。
 
-用户 12-31 决定：**4111 端口直接取消、取消从 mymota.pro 下载新包（后续走官方更新）、其他按反馈改、先不回帖等消息**。据此做了 0.7.1：
+用户 12-31 决定：**4111 端口直接取消、取消从 mymota.pro 下载新包（后续走官方更新）、其他按反馈改**；随后发话「推吧，更新PR」。
+
+### 0.7.1 代码改动（已推 main + tag v0.7.1）
 
 - 管理接口改挂宿主 Web 服务同源路由 `/llm-key-pool`，不再开 4111 端口；界面不再嵌 iframe。
 - 删除 `updater.js`、更新条、`/api/update*` 与更新相关配置，不再自带下载更新。
-- 清单描述（中英）按反馈重写：去掉 4111 地址与「内置更新检查」，中英信息对齐；中文 72 字。
-- 根目录 `registry.json` 已同步为 0.7.1 的新描述；`install.spec` 的 40 位提交号要等 0.7.1 本地提交后填。
-- PR #23 分支的 `manifests/dsh-llm-key-pool.json` 与 `registry.json` 尚未更新（等用户发话后再推）。
+- 清单描述（中英）重写对齐：去掉 4111 地址与「内置更新检查」，中文 72 字、英文 593 字符。
+- 项目仓库：`faf975f`（0.7.1 代码）→ `6489ea5`（根 registry.json 填 0.7.1 安装规格提交号），已推 origin/main；tag `v0.7.1`（2cb68d7，指向 faf975f）已推。
+
+### PR #23 已更新
+
+- fork 分支 `add-dsh-llm-key-pool` 新提交 **`eba803ce98c97376b14dca2b0f4a74fb808cc1bf`**（Update dsh-llm-key-pool manifest for 0.7.1）：
+  - `manifests/dsh-llm-key-pool.json`：version 0.7.1、`install.spec` = `github:Alexfoohao/dsh-llm-key-pool#faf975f79fbb1647dbee7b35d144f9f72c702b51`、中英描述重写。
+  - `registry.json` 用 `npm run build` 重新生成（仍 13 个插件，只改号池那一条）。
+  - 在 fork 当前 main（1c03459）上跑过：`npm run build` 通过、`npm run validate` 通过、`node --test scripts/build-registry.test.mjs` 6/6 通过。
+- PR 正文已更新为 0.7.1，写明取消独立端口、取消自更新、描述对齐与验证结果。
+- 已在 PR 回帖（issue comment 8243482144）：说明 P1 是上游 #22 的改动、描述已改、两个政策问题在 0.7.1 已消除、本地验证结果。
+- PR 状态：open，2 个提交，改动仅 2 个文件（+60 行）；`Validate Plugin Registry` 仍等维护者批准运行。
 
 ## 本机验证记录（2026-12-30）
 
@@ -51,6 +63,7 @@ DS Bot 的「添加插件」页底部「插件收录仓库」可以加自建 HTT
 
 ## 清单内容（与 PR 里的 manifests/dsh-llm-key-pool.json 一致）
 
-- id `dsh:dsh-llm-key-pool`，name「Key Pool」，中文名「号池（多池 / 自动切换）」，category `tools`，kind `dsh`，version 0.7.0
-- install.packageName `dsh-llm-key-pool`，install.spec `github:Alexfoohao/dsh-llm-key-pool#8f5485e652ec3962322b5ddaf5adf7bc5940f89e`
+- id `dsh:dsh-llm-key-pool`，name「Key Pool」，中文名「号池（多池 / 自动切换）」，category `tools`，kind `dsh`，version 0.7.1
+- install.packageName `dsh-llm-key-pool`，install.spec `github:Alexfoohao/dsh-llm-key-pool#faf975f79fbb1647dbee7b35d144f9f72c702b51`
 - homepage https://mymota.pro/dsh/llm-key-pool.html ，repository https://github.com/Alexfoohao/dsh-llm-key-pool
+- 中文描述 72 字、英文 593 字符，中英信息对齐；不再提 4111 端口与内置更新检查
