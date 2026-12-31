@@ -4,7 +4,7 @@
     {
       "id": "dsh:dsh-llm-key-pool",
       "name": "Key Pool",
-      "description": "Key pools for DeepSeek Harness and DS Bot: combine several already-configured model routes behind one route with automatic failover. When a member hits a quota window, weekly quota, a rate limit, an auth failure or stops working, the request moves to the next member and the turn keeps going. Supports multiple independent pools, per-pool cooldown, priority scheduling (default) or weighted rotation, session stickiness, usage stats, a panel built into the settings page, and a pool-level declaration of advertised context window and image support. No API keys are stored here; members keep their own provider credentials.",
+      "description": "Key pools for DeepSeek Harness and DS Bot. When a member runs out of quota or weekly quota, hits a rate limit, fails auth or stops working, the request switches to the next line and the turn keeps going. Multiple pools with independent cooldowns, priority or weighted rotation. Managed in Settings; no API keys stored.",
       "author": "Alexfoohao",
       "version": "0.7.1",
       "category": "tools",
@@ -27,7 +27,7 @@
       "locales": {
         "zh": {
           "name": "号池（多池 / 自动切换）",
-          "description": "多条线路聚合成一个号池，额度用尽、限流或鉴权失败时自动换下一条。支持多池独立冷却、优先级或轮流分流、会话粘性、用量统计、对外能力声明，在设置页管理，不保存密钥。"
+          "description": "DeepSeek Harness、DS Bot 号池：额度、周额度、限流、鉴权失败或线路失效时换线续答。多池独立冷却、优先级或按权重轮换，设置页管理，不存密钥。"
         }
       }
     }

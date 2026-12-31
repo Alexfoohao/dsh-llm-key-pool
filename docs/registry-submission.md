@@ -36,7 +36,7 @@ Gemini App 提了两个需要维护者拍板的问题（自带 updater 从 mymot
 
 - 管理接口改挂宿主 Web 服务同源路由 `/llm-key-pool`，不再开 4111 端口；界面不再嵌 iframe。
 - 删除 `updater.js`、更新条、`/api/update*` 与更新相关配置，不再自带下载更新。
-- 清单描述（中英）重写对齐：去掉 4111 地址与「内置更新检查」，中文 80 字、英文 593 字符。
+- 清单描述（中英）重写对齐：去掉 4111 地址与「内置更新检查」，中文 80 字、英文 318 字符。
 - 项目仓库：`faf975f`（0.7.1 代码）→ `6489ea5`（根 registry.json 填 0.7.1 安装规格提交号），已推 origin/main；tag `v0.7.1`（2cb68d7，指向 faf975f）已推。
 
 ### PR #23 已更新
@@ -47,8 +47,9 @@ Gemini App 提了两个需要维护者拍板的问题（自带 updater 从 mymot
   - 在 fork 当前 main（1c03459）上跑过：`npm run build` 通过、`npm run validate` 通过、`node --test scripts/build-registry.test.mjs` 6/6 通过。
 - PR 正文已更新为 0.7.1，写明取消独立端口、取消自更新、描述对齐与验证结果。
 - 已在 PR 回帖（issue comment 8243482144）：说明 P1 是上游 #22 的改动、描述已改、两个政策问题在 0.7.1 已消除、本地验证结果。
-- PR 状态：open，3 个提交，改动仅 2 个文件；`Validate Plugin Registry` 仍等维护者批准运行。
-- 复核跟进（2026-12-31 12:3x）：Margo 增量复核（needs-decision）指出中文描述比英文少了「轮流分流 / 在设置页管理 / 不保存密钥」；已在 fork 加提交 **`dac340600c3c85933f442a26d36fbaffcd2a6861`**（Align zh description with en）把中文补成 80 字：`多条线路聚合成一个号池，额度用尽、限流或鉴权失败时自动换下一条。支持多池独立冷却、优先级或轮流分流、会话粘性、用量统计、对外能力声明，在设置页管理，不保存密钥。`；`registry.json` 由 `npm run build` 重新生成；在 PR 回帖（issue comment 8244254744）。
+- PR 状态：open，4 个提交，改动仅 2 个文件；`Validate Plugin Registry` 仍等维护者批准运行。
+- 复核跟进（2026-12-31 12:3x）：Margo 增量复核指出中文描述比英文少了「轮流分流 / 在设置页管理 / 不保存密钥」；fork 提交 `dac3406` 把中文补成 80 字；PR 回帖 8244254744。
+- 二次复核（2026-12-31 13:2x）：Margo 又指出中文仍缺平台名、周额度/线路失效、按权重；改为**中英都精简成同一组事实**，fork 提交 **`f4e8f5c0ee1848396308cb4e12e65b3a6faad80c`：英文 318 字符、中文 80 字（`DeepSeek Harness、DS Bot 号池：额度、周额度、限流、鉴权失败或线路失效时换线续答。多池独立冷却、优先级或按权重轮换，设置页管理，不存密钥。`）；`registry.json` 重新生成；PR 正文的字数说明改为实测 80 字；PR 回帖 8245205036。两版描述都去掉了会话粘性/用量统计/对外声明的提及（README 里仍有），如需保留可再同步加回。
 
 ## 本机验证记录（2026-12-30）
 
@@ -67,4 +68,4 @@ DS Bot 的「添加插件」页底部「插件收录仓库」可以加自建 HTT
 - id `dsh:dsh-llm-key-pool`，name「Key Pool」，中文名「号池（多池 / 自动切换）」，category `tools`，kind `dsh`，version 0.7.1
 - install.packageName `dsh-llm-key-pool`，install.spec `github:Alexfoohao/dsh-llm-key-pool#faf975f79fbb1647dbee7b35d144f9f72c702b51`
 - homepage https://mymota.pro/dsh/llm-key-pool.html ，repository https://github.com/Alexfoohao/dsh-llm-key-pool
-- 中文描述 80 字、英文 593 字符，中英信息对齐（含轮流分流、在设置页管理、不保存密钥）；不再提 4111 端口与内置更新检查
+- 中英描述逐项对齐（平台、额度/周额度/限流/鉴权失败/线路失效、换线续答、多池独立冷却、优先级或按权重轮换、设置页管理、不存密钥）：中文 80 字、英文 318 字符；不再提 4111 端口与内置更新检查
